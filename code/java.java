@@ -18,6 +18,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -25,13 +26,17 @@ import de.robv.android.xposed.XposedBridge;
 
 public class Main {
     public static final String TAG = "MaxTrace";
-    public static final String VERSION = "1.1.9";
-    public static final int VERSION_CODE = 15;
+    public static final String VERSION = "1.1.11";
+    public static final int VERSION_CODE = 16;
 
     private static volatile boolean sTrackScreens = true;
     private static volatile boolean sTrackLags = true;
     private static volatile int sLagThresholdMs = 500;
     private static volatile boolean sInitialized = false;
+
+    private static final CopyOnWriteArrayList<XC_MethodHook.Unhook> sHooks = new CopyOnWriteArrayList<XC_MethodHook.Unhook>();
+    private static ComponentCallbacks2 sCompCallbacks = null;
+    private static Context sAppContext = null;
 
     private static WatchdogThread sWatchdog = null;
     private static final List<TrackedFragment> sTrackedFragments = Collections.synchronizedList(new ArrayList<TrackedFragment>());
@@ -41,19 +46,21 @@ public class Main {
     private static final List<CrashRecord> sCrashRecords = Collections.synchronizedList(new ArrayList<CrashRecord>());
     private static final int MAX_CRASH_RECORDS = 30;
     private static Thread.UncaughtExceptionHandler sPreviousUEH = null;
+    private static Thread.UncaughtExceptionHandler sOurUEH = null;
 
     private static final List<MemoryPressureRecord> sMemoryPressureRecords = Collections.synchronizedList(new ArrayList<MemoryPressureRecord>());
     private static final int MAX_MEMORY_PRESSURE_RECORDS = 20;
 
     // Thread ID -> Plugin ID attribution registry
+    private static final int MAX_THREAD_OWNERS = 500;
     private static final Map<Long, String> sThreadOwners = new ConcurrentHashMap<Long, String>();
 
     // NotificationCenter Event ID -> Event Name mapping (built dynamically from NotificationCenter static fields)
     private static final Map<Integer, String> sEventNames = new ConcurrentHashMap<Integer, String>();
     // Plugin ID -> (Event Name -> Count)
-    private static final Map<String, Map<String, Integer>> sPluginObserverDetails = new ConcurrentHashMap<String, Map<String, Integer>>();
+    private static final ConcurrentHashMap<String, ConcurrentHashMap<String, Integer>> sPluginObserverDetails = new ConcurrentHashMap<String, ConcurrentHashMap<String, Integer>>();
     // Plugin ID -> Total Observer Count
-    private static final Map<String, Integer> sObserverCounts = new ConcurrentHashMap<String, Integer>();
+    private static final ConcurrentHashMap<String, Integer> sObserverCounts = new ConcurrentHashMap<String, Integer>();
 
     // Plugin ID -> Network Request Stats (total, inLastMinute, lastRequestType, lastRequestTimestamp)
     public static class NetworkPluginStats {
@@ -236,31 +243,46 @@ public class Main {
         }
     }
 
+    private static String extractSegmentAfter(String cls, String prefix) {
+        int start = prefix.length();
+        if (cls.length() <= start) return cls;
+        int end = cls.indexOf('.', start);
+        return end > start ? cls.substring(start, end) : cls.substring(start);
+    }
+
+    private static boolean isLikelyPluginClass(String clsName) {
+        if (clsName == null) return false;
+        return clsName.contains("chaquo")
+                || clsName.contains("exteraplugins")
+                || clsName.contains("maxplugins")
+                || clsName.contains("PyObject")
+                || clsName.contains("ayugram.plugins")
+                || clsName.contains("exteragram.plugins")
+                || clsName.startsWith("$Proxy")
+                || clsName.contains(".$Proxy");
+    }
+
     public static String detectCulprit(StackTraceElement[] stack) {
         if (stack == null) return "Unknown";
         for (StackTraceElement elem : stack) {
             String cls = elem.getClassName();
             if (cls.startsWith("com.exteraplugins.")) {
-                String[] parts = cls.split("\\.");
-                String pId = parts.length >= 3 ? parts[2] : cls;
+                String pId = extractSegmentAfter(cls, "com.exteraplugins.");
                 String pName = sKnownPlugins.get(pId);
                 return pName != null ? "Plugin: " + pName + " (" + pId + ")" : "Plugin: " + pId;
             }
             if (cls.startsWith("com.ayugram.plugins.")) {
-                String[] parts = cls.split("\\.");
-                String pId = parts.length >= 4 ? parts[3] : cls;
+                String pId = extractSegmentAfter(cls, "com.ayugram.plugins.");
                 String pName = sKnownPlugins.get(pId);
                 return pName != null ? "Plugin: " + pName + " (" + pId + ")" : "Plugin: " + pId;
             }
             if (cls.startsWith("plugins.")) {
-                String[] parts = cls.split("\\.");
-                String pId = parts.length >= 2 ? parts[1] : cls;
+                String pId = extractSegmentAfter(cls, "plugins.");
                 String pName = sKnownPlugins.get(pId);
                 return pName != null ? "Plugin: " + pName + " (" + pId + ")" : "Plugin: " + pId;
             }
             if (cls.startsWith("com.exteragram.plugins.")) {
-                String[] parts = cls.split("\\.");
-                String pId = parts.length >= 4 ? parts[3] : cls;
+                String pId = extractSegmentAfter(cls, "com.exteragram.plugins.");
                 String pName = sKnownPlugins.get(pId);
                 return pName != null ? "Plugin: " + pName + " (" + pId + ")" : "Plugin: " + pId;
             }
@@ -320,7 +342,7 @@ public class Main {
         try {
             Class<?> baseFragmentClass = Class.forName("org.telegram.ui.ActionBar.BaseFragment");
             Method onFragmentDestroyMethod = baseFragmentClass.getDeclaredMethod("onFragmentDestroy");
-            XposedBridge.hookMethod(onFragmentDestroyMethod, new XC_MethodHook() {
+            XC_MethodHook.Unhook u = XposedBridge.hookMethod(onFragmentDestroyMethod, new XC_MethodHook() {
                 @Override
                 public void afterHookedMethod(MethodHookParam param) {
                     if (!sTrackScreens) return;
@@ -330,6 +352,7 @@ public class Main {
                     }
                 }
             });
+            if (u != null) sHooks.add(u);
             Log.d(TAG, "Hooked BaseFragment.onFragmentDestroy");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook BaseFragment.onFragmentDestroy", t);
@@ -339,7 +362,7 @@ public class Main {
     private static void hookThreadStart() {
         try {
             Method startMethod = Thread.class.getDeclaredMethod("start");
-            XposedBridge.hookMethod(startMethod, new XC_MethodHook() {
+            XC_MethodHook.Unhook u = XposedBridge.hookMethod(startMethod, new XC_MethodHook() {
                 @Override
                 public void beforeHookedMethod(MethodHookParam param) {
                     try {
@@ -348,12 +371,22 @@ public class Main {
                         StackTraceElement[] stack = Thread.currentThread().getStackTrace();
                         String culprit = detectCulprit(stack);
                         if (culprit != null && (culprit.startsWith("Plugin: ") || culprit.startsWith("Python: "))) {
+                            if (sThreadOwners.size() >= MAX_THREAD_OWNERS) {
+                                Iterator<Long> it = sThreadOwners.keySet().iterator();
+                                int toRemove = sThreadOwners.size() - (MAX_THREAD_OWNERS / 2);
+                                while (it.hasNext() && toRemove > 0) {
+                                    it.next();
+                                    it.remove();
+                                    toRemove--;
+                                }
+                            }
                             sThreadOwners.put(target.getId(), culprit);
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             });
+            if (u != null) sHooks.add(u);
             Log.d(TAG, "Hooked Thread.start for thread-attribution");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to hook Thread.start", t);
@@ -364,10 +397,20 @@ public class Main {
         try {
             for (Field f : ncClass.getDeclaredFields()) {
                 if (f.getType() == int.class && java.lang.reflect.Modifier.isStatic(f.getModifiers())) {
+                    String fname = f.getName();
+                    if ("totalEvents".equals(fname)
+                            || "currentAccount".equals(fname)
+                            || "allowedNotifications".equals(fname)
+                            || "currentHeavyOperationFlags".equals(fname)
+                            || "allowedNotificationsDumping".equals(fname)) {
+                        continue;
+                    }
                     try {
                         f.setAccessible(true);
                         int id = f.getInt(null);
-                        sEventNames.put(id, f.getName());
+                        if (id > 0) {
+                            sEventNames.put(id, fname);
+                        }
                     } catch (Throwable ignored) {
                     }
                 }
@@ -387,7 +430,7 @@ public class Main {
                 String name = m.getName();
                 Class<?>[] pTypes = m.getParameterTypes();
                 if ("addObserver".equals(name) && pTypes.length >= 2 && pTypes[1] == int.class) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         public void afterHookedMethod(MethodHookParam param) {
                             try {
@@ -398,23 +441,19 @@ public class Main {
                                     String eventName = sEventNames.get(eventId);
                                     if (eventName == null) eventName = "Event#" + eventId;
 
-                                    Integer cur = sObserverCounts.get(culprit);
-                                    sObserverCounts.put(culprit, cur == null ? 1 : cur + 1);
+                                    sObserverCounts.compute(culprit, (k, v) -> v == null ? 1 : v + 1);
 
-                                    Map<String, Integer> details = sPluginObserverDetails.get(culprit);
-                                    if (details == null) {
-                                        details = new ConcurrentHashMap<String, Integer>();
-                                        sPluginObserverDetails.put(culprit, details);
-                                    }
-                                    Integer eCur = details.get(eventName);
-                                    details.put(eventName, eCur == null ? 1 : eCur + 1);
+                                    ConcurrentHashMap<String, Integer> details = sPluginObserverDetails.computeIfAbsent(
+                                            culprit, k -> new ConcurrentHashMap<String, Integer>());
+                                    details.compute(eventName, (k, v) -> v == null ? 1 : v + 1);
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     });
+                    if (u != null) sHooks.add(u);
                 } else if ("removeObserver".equals(name) && pTypes.length >= 2 && pTypes[1] == int.class) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         public void afterHookedMethod(MethodHookParam param) {
                             try {
@@ -425,23 +464,18 @@ public class Main {
                                     String eventName = sEventNames.get(eventId);
                                     if (eventName == null) eventName = "Event#" + eventId;
 
-                                    Integer cur = sObserverCounts.get(culprit);
-                                    if (cur != null && cur > 0) {
-                                        sObserverCounts.put(culprit, cur - 1);
-                                    }
+                                    sObserverCounts.compute(culprit, (k, v) -> (v == null || v <= 1) ? null : v - 1);
 
-                                    Map<String, Integer> details = sPluginObserverDetails.get(culprit);
+                                    ConcurrentHashMap<String, Integer> details = sPluginObserverDetails.get(culprit);
                                     if (details != null) {
-                                        Integer eCur = details.get(eventName);
-                                        if (eCur != null && eCur > 0) {
-                                            details.put(eventName, eCur - 1);
-                                        }
+                                        details.compute(eventName, (k, v) -> (v == null || v <= 1) ? null : v - 1);
                                     }
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                     });
+                    if (u != null) sHooks.add(u);
                 }
             }
             Log.d(TAG, "Hooked NotificationCenter observers with event details");
@@ -454,22 +488,30 @@ public class Main {
         try {
             Class<?> cmClass = Class.forName("org.telegram.tgnet.ConnectionsManager");
             for (Method m : cmClass.getDeclaredMethods()) {
-                if (m.getName().startsWith("sendRequest") && m.getParameterTypes().length > 0) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                if ("sendRequestInternal".equals(m.getName()) && m.getParameterTypes().length > 0) {
+                    XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
-                                StackTraceElement[] stack = Thread.currentThread().getStackTrace();
-                                String culprit = detectCulprit(stack);
+                                String culprit = sThreadOwners.get(Thread.currentThread().getId());
+                                if (culprit == null) {
+                                    boolean maybePlugin = false;
+                                    for (int i = 0; i < param.args.length; i++) {
+                                        Object arg = param.args[i];
+                                        if (arg != null && isLikelyPluginClass(arg.getClass().getName())) {
+                                            maybePlugin = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!maybePlugin) return;
+                                    StackTraceElement[] stack = Thread.currentThread().getStackTrace();
+                                    culprit = detectCulprit(stack);
+                                }
                                 if (culprit != null && (culprit.startsWith("Plugin: ") || culprit.startsWith("Python: "))) {
                                     Object tlObj = param.args[0];
                                     String reqType = tlObj != null ? tlObj.getClass().getSimpleName() : "TLObject";
 
-                                    NetworkPluginStats stats = sNetworkStats.get(culprit);
-                                    if (stats == null) {
-                                        stats = new NetworkPluginStats();
-                                        sNetworkStats.put(culprit, stats);
-                                    }
+                                    NetworkPluginStats stats = sNetworkStats.computeIfAbsent(culprit, k -> new NetworkPluginStats());
                                     long now = System.currentTimeMillis();
                                     synchronized (stats) {
                                         stats.totalRequests++;
@@ -492,11 +534,12 @@ public class Main {
                             }
                         }
                     });
+                    if (u != null) sHooks.add(u);
                 }
             }
-            Log.d(TAG, "Hooked ConnectionsManager.sendRequest for network attribution");
+            Log.d(TAG, "Hooked ConnectionsManager.sendRequestInternal for network attribution");
         } catch (Throwable t) {
-            Log.e(TAG, "Failed to hook ConnectionsManager.sendRequest", t);
+            Log.e(TAG, "Failed to hook ConnectionsManager.sendRequestInternal", t);
         }
     }
 
@@ -505,12 +548,21 @@ public class Main {
             Class<?> auClass = Class.forName("org.telegram.messenger.AndroidUtilities");
             for (Method m : auClass.getDeclaredMethods()) {
                 if ("runOnUIThread".equals(m.getName()) && m.getParameterTypes().length > 0 && m.getParameterTypes()[0] == Runnable.class) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
                         @Override
                         public void beforeHookedMethod(MethodHookParam param) {
                             try {
                                 final Runnable original = (Runnable) param.args[0];
                                 if (original == null) return;
+                                String rCls = original.getClass().getName();
+                                if (!rCls.contains("chaquo")
+                                        && !rCls.contains("exteraplugins")
+                                        && !rCls.contains("maxplugins")
+                                        && !rCls.contains("PyObject")
+                                        && !rCls.contains("ayugram.plugins")
+                                        && !rCls.contains("exteragram.plugins")) {
+                                    return;
+                                }
                                 StackTraceElement[] stack = Thread.currentThread().getStackTrace();
                                 final String culprit = detectCulprit(stack);
                                 if (culprit != null && (culprit.startsWith("Plugin: ") || culprit.startsWith("Python: "))) {
@@ -535,6 +587,7 @@ public class Main {
                             }
                         }
                     });
+                    if (u != null) sHooks.add(u);
                 }
             }
             Log.d(TAG, "Hooked AndroidUtilities.runOnUIThread for task stall attribution");
@@ -546,11 +599,11 @@ public class Main {
     private static void installUncaughtExceptionHandler() {
         try {
             Thread.UncaughtExceptionHandler defaultHandler = Thread.getDefaultUncaughtExceptionHandler();
-            if (defaultHandler != null && defaultHandler.getClass().getName().contains("MaxTrace")) {
+            if (defaultHandler != null && (defaultHandler == sOurUEH || defaultHandler.getClass().getName().contains("MaxTrace"))) {
                 return;
             }
             sPreviousUEH = defaultHandler;
-            Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            sOurUEH = new Thread.UncaughtExceptionHandler() {
                 @Override
                 public void uncaughtException(Thread thread, Throwable throwable) {
                     try {
@@ -569,11 +622,13 @@ public class Main {
                         Log.e(TAG, "MaxTrace intercepted crash in thread [" + tName + "] attributed to: " + culprit);
                     } catch (Throwable ignored) {
                     }
-                    if (sPreviousUEH != null) {
-                        sPreviousUEH.uncaughtException(thread, throwable);
+                    Thread.UncaughtExceptionHandler prev = sPreviousUEH;
+                    if (prev != null) {
+                        prev.uncaughtException(thread, throwable);
                     }
                 }
-            });
+            };
+            Thread.setDefaultUncaughtExceptionHandler(sOurUEH);
             Log.d(TAG, "Installed MaxTrace Java UncaughtExceptionHandler");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to install UncaughtExceptionHandler", t);
@@ -581,9 +636,11 @@ public class Main {
     }
 
     public static void registerComponentCallbacks(Context context) {
-        if (context == null) return;
+        if (context == null || sCompCallbacks != null) return;
         try {
-            context.getApplicationContext().registerComponentCallbacks(new ComponentCallbacks2() {
+            Context appCtx = context.getApplicationContext();
+            if (appCtx == null) appCtx = context;
+            ComponentCallbacks2 cb = new ComponentCallbacks2() {
                 @Override
                 public void onTrimMemory(int level) {
                     long now = System.currentTimeMillis();
@@ -616,7 +673,10 @@ public class Main {
                 public void onLowMemory() {
                     onTrimMemory(TRIM_MEMORY_COMPLETE);
                 }
-            });
+            };
+            appCtx.registerComponentCallbacks(cb);
+            sAppContext = appCtx;
+            sCompCallbacks = cb;
             Log.d(TAG, "ComponentCallbacks2 registered successfully");
         } catch (Throwable t) {
             Log.e(TAG, "Failed to register ComponentCallbacks2", t);
@@ -665,13 +725,51 @@ public class Main {
         sLagThresholdMs = lagThresholdMs;
     }
 
-    public static synchronized void pyStopWatchdog() {
+    public static synchronized void pyUnload() {
         if (sWatchdog != null) {
             sWatchdog.stopWatchdog();
             sWatchdog = null;
         }
+        for (XC_MethodHook.Unhook u : sHooks) {
+            try {
+                if (u != null) u.unhook();
+            } catch (Throwable ignored) {
+            }
+        }
+        sHooks.clear();
+        try {
+            if (sCompCallbacks != null) {
+                Context ctx = sAppContext;
+                if (ctx == null) {
+                    Class<?> appLoader = Class.forName("org.telegram.messenger.ApplicationLoader");
+                    ctx = (Context) appLoader.getField("applicationContext").get(null);
+                }
+                if (ctx != null) {
+                    ctx.unregisterComponentCallbacks(sCompCallbacks);
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            sCompCallbacks = null;
+            sAppContext = null;
+        }
+        try {
+            if (sOurUEH != null && Thread.getDefaultUncaughtExceptionHandler() == sOurUEH) {
+                Thread.setDefaultUncaughtExceptionHandler(sPreviousUEH);
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            sOurUEH = null;
+            sPreviousUEH = null;
+        }
+        sTrackedFragments.clear();
+        sThreadOwners.clear();
         sInitialized = false;
-        Log.i(TAG, "MaxTrace stopped");
+        Log.i(TAG, "MaxTrace unloaded cleanly");
+    }
+
+    public static synchronized void pyStopWatchdog() {
+        pyUnload();
     }
 
     public static String pyGetThreadOwner(long tid) {
@@ -709,7 +807,7 @@ public class Main {
         StringBuilder sb = new StringBuilder();
         sb.append("{");
         boolean firstP = true;
-        for (Map.Entry<String, Map<String, Integer>> pEntry : sPluginObserverDetails.entrySet()) {
+        for (Map.Entry<String, ConcurrentHashMap<String, Integer>> pEntry : sPluginObserverDetails.entrySet()) {
             if (!firstP) sb.append(",");
             firstP = false;
             sb.append("\"").append(escapeJson(pEntry.getKey())).append("\":{");
@@ -754,14 +852,21 @@ public class Main {
     }
 
     public static void pyForceGC() {
-        try {
-            Runtime.getRuntime().gc();
-            System.gc();
-            Thread.sleep(50);
-            Runtime.getRuntime().gc();
-            System.gc();
-        } catch (Throwable ignored) {
-        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Runtime.getRuntime().gc();
+                    System.gc();
+                    Thread.sleep(50);
+                    Runtime.getRuntime().gc();
+                    System.gc();
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "MaxTrace-GC");
+        t.setDaemon(true);
+        t.start();
     }
 
     public static String pyGetLeaksJson() {
