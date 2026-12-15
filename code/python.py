@@ -102,7 +102,7 @@ except Exception:
 
 __id__ = "MaxTrace"
 __name__ = "MaxTrace"
-__version__ = "1.1.11"
+__version__ = "1.2.0"
 _CULPRIT_DETECTOR_SELF_MARKER = "CULPRIT_DETECTOR_SELF_MARKER_v1"
 __description__ = "MaxTrace — мощный детектор утечек, лагов и багов других плагинов (безопасная версия Culprit Detector [thx chestertech])"
 __author__ = "@itNotMax - @MaxExteraPlugins"
@@ -22453,6 +22453,151 @@ def _wg_run_ui(fn):
         except Exception: pass
         return False
 
+# ============================================================
+# Material Design 3 (M3 / Material You) Pure-Python UI Helpers
+# Safe for Chaquopy: pure bit-shifting only, no Java Color.red/rgb
+# ============================================================
+
+def _m3_jint(c):
+    from java import jint
+    c = int(c) & 0xFFFFFFFF
+    return jint(c - 0x100000000 if c >= 0x80000000 else c)
+
+def _m3_blend(c1, c2, ratio):
+    c1 = int(c1) & 0xFFFFFFFF
+    c2 = int(c2) & 0xFFFFFFFF
+    inv = 1.0 - float(ratio)
+    r = int(((c1 >> 16) & 0xFF) * inv + ((c2 >> 16) & 0xFF) * ratio)
+    g = int(((c1 >> 8) & 0xFF) * inv + ((c2 >> 8) & 0xFF) * ratio)
+    b = int((c1 & 0xFF) * inv + (c2 & 0xFF) * ratio)
+    r = 0 if r < 0 else (255 if r > 255 else r)
+    g = 0 if g < 0 else (255 if g > 255 else g)
+    b = 0 if b < 0 else (255 if b > 255 else b)
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+def _m3_with_alpha(c, alpha):
+    a = 0 if alpha < 0 else (255 if alpha > 255 else int(alpha))
+    return (int(c) & 0x00FFFFFF) | (a << 24)
+
+def _m3_sys_color(ctx, name, fallback):
+    try:
+        Build = find_class("android.os.Build")
+        if ctx is not None and int(Build.VERSION.SDK_INT) >= 31:
+            rid = int(ctx.getResources().getIdentifier(name, "color", "android"))
+            if rid != 0:
+                return int(ctx.getColor(rid)) & 0xFFFFFFFF
+    except Exception:
+        pass
+    return int(fallback) & 0xFFFFFFFF
+
+def _m3_is_dark():
+    try:
+        Theme = find_class("org.telegram.ui.ActionBar.Theme")
+        return bool(Theme.isCurrentThemeDark())
+    except Exception:
+        return True
+
+def _m3_resolve_palette(ctx=None):
+    if ctx is None:
+        try:
+            ctx = find_class("org.telegram.messenger.ApplicationLoader").applicationContext
+        except Exception:
+            ctx = None
+    dark = _m3_is_dark()
+    if dark:
+        n900 = _m3_sys_color(ctx, "system_neutral1_900", 0xFF191C20)
+        n800 = _m3_sys_color(ctx, "system_neutral1_800", 0xFF2E3135)
+        n1000 = _m3_sys_color(ctx, "system_neutral1_1000", 0xFF0C0E12)
+        n100 = _m3_sys_color(ctx, "system_neutral1_100", 0xFFE2E2E9)
+        nv200 = _m3_sys_color(ctx, "system_neutral2_200", 0xFFC4C6D0)
+        nv400 = _m3_sys_color(ctx, "system_neutral2_400", 0xFF8E9099)
+        nv700 = _m3_sys_color(ctx, "system_neutral2_700", 0xFF44474F)
+        primary = _m3_sys_color(ctx, "system_accent1_200", 0xFFB0C6FF)
+        return {
+            "dark": True,
+            "surface": _m3_blend(n900, n1000, 0.55),
+            "surfaceContainerLow": _m3_blend(n900, n1000, 0.25),
+            "surfaceContainer": n900,
+            "surfaceContainerHigh": _m3_blend(n900, n800, 0.45),
+            "surfaceContainerHighest": _m3_blend(n900, n800, 0.85),
+            "primary": primary,
+            "onPrimary": _m3_sys_color(ctx, "system_accent1_800", 0xFF002D6E),
+            "primaryContainer": _m3_sys_color(ctx, "system_accent1_700", 0xFF28437F),
+            "onPrimaryContainer": _m3_sys_color(ctx, "system_accent1_100", 0xFFD9E2FF),
+            "secondaryContainer": _m3_sys_color(ctx, "system_accent2_700", 0xFF3E4759),
+            "onSecondaryContainer": _m3_sys_color(ctx, "system_accent2_100", 0xFFDAE2F9),
+            "onSurface": n100,
+            "onSurfaceVariant": nv200,
+            "outline": nv400,
+            "outlineVariant": nv700,
+            "alarmFg": 0xFFFF6E68,
+            "alarmBg": 0x2EFF5449,
+            "warnFg": 0xFFFFB25E,
+            "warnBg": 0x2EFF9500,
+            "okFg": 0xFF5EE0A0,
+            "okBg": 0x2834D399,
+        }
+    else:
+        n10 = _m3_sys_color(ctx, "system_neutral1_10", 0xFFFBFBFF)
+        n50 = _m3_sys_color(ctx, "system_neutral1_50", 0xFFF0F1F8)
+        n100 = _m3_sys_color(ctx, "system_neutral1_100", 0xFFE3E5EE)
+        n900 = _m3_sys_color(ctx, "system_neutral1_900", 0xFF1A1B20)
+        nv700 = _m3_sys_color(ctx, "system_neutral2_700", 0xFF45464F)
+        nv500 = _m3_sys_color(ctx, "system_neutral2_500", 0xFF757780)
+        nv200 = _m3_sys_color(ctx, "system_neutral2_200", 0xFFC5C6D0)
+        primary = _m3_sys_color(ctx, "system_accent1_600", 0xFF3E5AA9)
+        return {
+            "dark": False,
+            "surface": _m3_blend(n10, n50, 0.25),
+            "surfaceContainerLow": _m3_blend(n10, n50, 0.55),
+            "surfaceContainer": n50,
+            "surfaceContainerHigh": _m3_blend(n50, n100, 0.50),
+            "surfaceContainerHighest": n100,
+            "primary": primary,
+            "onPrimary": 0xFFFFFFFF,
+            "primaryContainer": _m3_sys_color(ctx, "system_accent1_100", 0xFFD9E2FF),
+            "onPrimaryContainer": _m3_sys_color(ctx, "system_accent1_900", 0xFF001945),
+            "secondaryContainer": _m3_sys_color(ctx, "system_accent2_100", 0xFFDAE2F9),
+            "onSecondaryContainer": _m3_sys_color(ctx, "system_accent2_900", 0xFF131C2B),
+            "onSurface": n900,
+            "onSurfaceVariant": nv700,
+            "outline": nv500,
+            "outlineVariant": nv200,
+            "alarmFg": 0xFFC62828,
+            "alarmBg": 0x1FD32F2F,
+            "warnFg": 0xFFC25E00,
+            "warnBg": 0x1FED6C02,
+            "okFg": 0xFF147A4B,
+            "okBg": 0x1E10B981,
+        }
+
+def _m3_shape(bg_color, radius_dp=20.0, stroke_color=0):
+    GradientDrawable = find_class("android.graphics.drawable.GradientDrawable")
+    AndroidUtilities = find_class("org.telegram.messenger.AndroidUtilities")
+    gd = GradientDrawable()
+    gd.setColor(_m3_jint(bg_color))
+    gd.setCornerRadius(float(AndroidUtilities.dp(float(radius_dp))))
+    if stroke_color:
+        gd.setStroke(int(AndroidUtilities.dp(1.0)), _m3_jint(stroke_color))
+    return gd
+
+def _m3_ripple(bg_color, ripple_color, radius_dp=999.0, stroke_color=0):
+    try:
+        RippleDrawable = find_class("android.graphics.drawable.RippleDrawable")
+        ColorStateList = find_class("android.content.res.ColorStateList")
+        content = _m3_shape(bg_color, radius_dp, stroke_color)
+        mask = _m3_shape(0xFFFFFFFF, radius_dp, 0)
+        return RippleDrawable(ColorStateList.valueOf(_m3_jint(ripple_color)), content, mask)
+    except Exception:
+        return _m3_shape(bg_color, radius_dp, stroke_color)
+
+def _m3_haptic(view):
+    try:
+        if view is not None:
+            view.performHapticFeedback(3)  # HapticFeedbackConstants.KEYBOARD_TAP
+    except Exception:
+        pass
+
 _WG_RENDER_MVEL = """
 int p1 = indexOf('|');
 int p2 = indexOf('|', p1 + 1);
@@ -22482,9 +22627,6 @@ if (par != null) {
     }
 }
 
-int baseBg = Theme.getColor(key_bg);
-bg.setColor((int) ((baseBg & 16777215) | -436207616));
-
 int colorInt = Integer.parseInt(substring(p1 + 1, p2));
 tv.setText(substring(p2 + 1));
 
@@ -22492,9 +22634,8 @@ if (colorInt != 0) {
     tv.setTextColor(colorInt);
     iv.setColorFilter(colorInt);
 } else {
-    int txtCol = Theme.getColor(key_txt);
-    tv.setTextColor(txtCol);
-    iv.setColorFilter(txtCol);
+    tv.setTextColor(m3_fg);
+    iv.setColorFilter(m3_fg);
 }
 return true;
 """
@@ -22754,12 +22895,12 @@ class _CdWidget:
         root = LinearLayout(act)
         root.setOrientation(0)
         root.setGravity(16)
-        root.setPadding(self._dp(10), self._dp(5), self._dp(10), self._dp(5))
-        bg = GradientDrawable()
-        bg.setCornerRadius(float(self._dp(16)))
+        root.setPadding(self._dp(14), self._dp(7), self._dp(14), self._dp(7))
+        pal = _m3_resolve_palette(act)
+        bg = _m3_shape(_m3_with_alpha(pal["surfaceContainerHigh"], 238), 999.0, pal["outlineVariant"])
         root.setBackground(bg)
         self._bg = bg
-        try: root.setElevation(float(self._dp(8)))
+        try: root.setElevation(0.0)
         except Exception: pass
         iv = ImageView(act)
         try:
@@ -22798,6 +22939,7 @@ class _CdWidget:
             rctx.put("LaunchActivity", LaunchActivity)
             rctx.put("key_bg", Theme.key_windowBackgroundWhite)
             rctx.put("key_txt", Theme.key_windowBackgroundWhiteBlackText)
+            rctx.put("m3_fg", _m3_jint(pal["onSurface"]))
             self._render_ctx = rctx
         except Exception as e:
             _log("Block#36 +VV: render ctx err: %s" % e)
@@ -22912,13 +23054,18 @@ class _CdWidget:
     def sync_theme(self):
         try:
             if self._bg is None: return
-            Theme = find_class("org.telegram.ui.ActionBar.Theme")
-            base = int(Theme.getColor(Theme.key_windowBackgroundWhite))
-            c = (base & 16777215) | (230 << 24)
-            c &= 4294967295
-            if c >= 2147483648: c -= 4294967296
-            from java import jint
-            self._bg.setColor(jint(c))
+            act = self._activity()
+            pal = _m3_resolve_palette(act)
+            self._bg.setColor(_m3_jint(_m3_with_alpha(pal["surfaceContainerHigh"], 238)))
+            try:
+                self._bg.setStroke(self._dp(1), _m3_jint(pal["outlineVariant"]))
+            except Exception:
+                pass
+            if self._render_ctx is not None:
+                try:
+                    self._render_ctx.put("m3_fg", _m3_jint(pal["onSurface"]))
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -22940,10 +23087,13 @@ class _CdWidget:
 
     def _color_int(self):
         cards = self._cards
+        pal = _m3_resolve_palette(self._activity())
         if any(c.get("event_scope") == "current" and c.get("alert_level", "alarm") == "alarm" for c in cards):
-            return -769226
+            c = pal["alarmFg"]
+            return c - 0x100000000 if c >= 0x80000000 else c
         if any(c.get("event_scope") == "current" and c.get("alert_level") == "warning" for c in cards):
-            return -26624
+            c = pal["warnFg"]
+            return c - 0x100000000 if c >= 0x80000000 else c
         return 0
 
     def _payload(self):
@@ -23047,8 +23197,10 @@ class _CdWidget:
         st.put("lp_run", lp_run)
         def dispatch(res, v):
             if res == "M":
+                _m3_haptic(v)
                 wg.show_menu(v)
             elif res == "C":
+                _m3_haptic(v)
                 wg._rot += 1
                 wg.render()
             elif "," in res:
@@ -23193,6 +23345,12 @@ class _CdWidget:
             _log("Block#36 menu err: %s" % e)
 
     def show_all(self):
+        if _DEX.is_loaded():
+            try:
+                self.plugin._ui_open_m3_dashboard()
+                return
+            except Exception as e:
+                _log("Block#36 M3 dashboard open err: %s" % e)
         wg = self
         with self._dlg_lock:
             if self._dlg_inflight:
@@ -23242,27 +23400,46 @@ class _CdWidget:
                     act = fragment.getParentActivity()
                     Builder = find_class("org.telegram.ui.ActionBar.AlertDialog$Builder")
                     b = Builder(act)
-                    b.setTitle(wg.plugin._t("Показать всех виновников"))
                     try:
+                        LinearLayout = find_class("android.widget.LinearLayout")
                         TextView = find_class("android.widget.TextView")
                         ScrollView = find_class("android.widget.ScrollView")
+                        Typeface = find_class("android.graphics.Typeface")
+                        pal = _m3_resolve_palette(act)
+                        root = LinearLayout(act)
+                        root.setOrientation(1)
+                        root.setBackground(_m3_shape(pal["surfaceContainerHigh"], 24.0, 0))
+                        root.setPadding(wg._dp(20), wg._dp(18), wg._dp(20), wg._dp(16))
+
+                        title_tv = TextView(act)
+                        title_tv.setText(wg.plugin._t("Показать всех виновников"))
+                        title_tv.setTextSize(17.0)
+                        title_tv.setTypeface(Typeface.DEFAULT_BOLD)
+                        title_tv.setTextColor(_m3_jint(pal["onSurface"]))
+                        title_tv.setPadding(0, 0, 0, wg._dp(10))
+                        root.addView(title_tv)
+
+                        sv = ScrollView(act)
+                        sv.setBackground(_m3_shape(pal["surfaceContainerLow"], 16.0, pal["outlineVariant"]))
+                        sv.setPadding(wg._dp(12), wg._dp(10), wg._dp(12), wg._dp(10))
                         tv = TextView(act)
                         tv.setText(text)
-                        tv.setTextSize(13.0)
-                        try:
-                            Theme = find_class("org.telegram.ui.ActionBar.Theme")
-                            tv.setTextColor(jint(Theme.getColor(Theme.key_dialogTextBlack)))
-                        except Exception: pass
-                        pad = wg._dp(16)
-                        tv.setPadding(pad, pad, pad, pad)
-                        sv = ScrollView(act)
+                        tv.setTextSize(12.5)
+                        tv.setTextColor(_m3_jint(pal["onSurface"]))
                         sv.addView(tv)
-                        b.setView(sv)
+                        LLP = find_class("android.widget.LinearLayout$LayoutParams")
+                        root.addView(sv, LLP(-1, wg._dp(280)))
+                        b.setView(root)
                     except Exception:
+                        b.setTitle(wg.plugin._t("Показать всех виновников"))
                         b.setMessage(text)
                     try: b.setPositiveButton(wg.plugin._t("Закрыть"), None)
                     except Exception: pass
                     dlg = b.create()
+                    try:
+                        if dlg.getWindow() is not None:
+                            dlg.getWindow().setBackgroundDrawableResource(17170445)  # android.R.color.transparent
+                    except Exception: pass
                     _old_dlg = wg._dialog
                     wg._dialog = None
                     if _old_dlg is not None:
@@ -23780,14 +23957,15 @@ class AuthorChannelHelper:
             from android.widget import LinearLayout, TextView, ImageView
             from android.view import Gravity
             from org.telegram.messenger import AndroidUtilities
-            from org.telegram.ui.ActionBar import Theme
 
             dp = AndroidUtilities.dp
+            pal = _m3_resolve_palette(act)
 
             layout = LinearLayout(act)
             layout.setOrientation(LinearLayout.VERTICAL)
             layout.setGravity(Gravity.CENTER_HORIZONTAL)
-            layout.setPadding(dp(24), dp(20), dp(24), dp(10))
+            layout.setBackground(_m3_shape(pal["surfaceContainerHigh"], 24.0, 0))
+            layout.setPadding(dp(24), dp(22), dp(24), dp(14))
 
             sticker_drawable = None
             if self.icon_sticker:
@@ -23807,12 +23985,23 @@ class AuthorChannelHelper:
                 lp_iv.bottomMargin = dp(14)
                 layout.addView(iv, lp_iv)
 
+            badge = TextView(act)
+            badge.setText("@MaxExteraPlugins")
+            badge.setTextSize(12.0)
+            badge.setTypeface(AndroidUtilities.bold())
+            badge.setTextColor(_m3_jint(pal["onPrimaryContainer"]))
+            badge.setBackground(_m3_shape(pal["primaryContainer"], 999.0, 0))
+            badge.setPadding(dp(12), dp(4), dp(12), dp(4))
+            lp_b = LinearLayout.LayoutParams(-2, -2)
+            lp_b.bottomMargin = dp(10)
+            layout.addView(badge, lp_b)
+
             if title_text:
                 tt = TextView(act)
                 tt.setText(title_text)
                 tt.setTextSize(19.0)
                 tt.setTypeface(AndroidUtilities.bold())
-                tt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                tt.setTextColor(_m3_jint(pal["onSurface"]))
                 tt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_t = LinearLayout.LayoutParams(-1, -2)
                 lp_t.bottomMargin = dp(8)
@@ -23821,8 +24010,8 @@ class AuthorChannelHelper:
             if message_text:
                 mt = TextView(act)
                 mt.setText(message_text)
-                mt.setTextSize(15.0)
-                mt.setTextColor(Theme.getColor(Theme.key_dialogTextBlack))
+                mt.setTextSize(14.5)
+                mt.setTextColor(_m3_jint(pal["onSurfaceVariant"]))
                 mt.setLineSpacing(float(dp(3)), 1.0)
                 mt.setGravity(Gravity.CENTER_HORIZONTAL)
                 lp_m = LinearLayout.LayoutParams(-1, -2)
@@ -26386,7 +26575,7 @@ class Plugin(BasePlugin):
                 ts = record.get("timestamp", 0)
                 t_str = time.strftime("%H:%M:%S", time.localtime(ts / 1000)) if ts else ""
                 full_stack = record.get("fullStack", "")
-                def make_click(c=culprit, d=dur, s=full_stack):
+                def make_click(c=culprit, d=dur, s=full_stack, ts_s=t_str):
                     def handler(*_):
                         try:
                             from ui.alert import AlertDialogBuilder
@@ -26394,9 +26583,60 @@ class Plugin(BasePlugin):
                             frag = get_last_fragment()
                             act = frag.getParentActivity() if frag else None
                             b = AlertDialogBuilder(act) if act else AlertDialogBuilder()
-                            b.set_title(f"Зависание {d} мс — {c}")
-                            b.set_message(f"Виновник: {c}\nДлительность: {d} мс\n\nСтек вызовов:\n{s}")
-                            b.set_positive_button("Закрыть", None)
+                            if act is not None:
+                                LinearLayout = find_class("android.widget.LinearLayout")
+                                TextView = find_class("android.widget.TextView")
+                                ScrollView = find_class("android.widget.ScrollView")
+                                Typeface = find_class("android.graphics.Typeface")
+                                AndroidUtilities = find_class("org.telegram.messenger.AndroidUtilities")
+                                LLP = find_class("android.widget.LinearLayout$LayoutParams")
+                                dp = AndroidUtilities.dp
+                                pal = _m3_resolve_palette(act)
+                                severe = int(d) >= 1000
+                                fg = pal["alarmFg"] if severe else pal["warnFg"]
+                                bg = pal["alarmBg"] if severe else pal["warnBg"]
+
+                                root = LinearLayout(act)
+                                root.setOrientation(1)
+                                root.setBackground(_m3_shape(pal["surfaceContainerHigh"], 24.0, 0))
+                                root.setPadding(dp(20), dp(18), dp(20), dp(14))
+
+                                badge = TextView(act)
+                                badge.setText(f"{d} ms  •  {ts_s}")
+                                badge.setTextSize(12.0)
+                                badge.setTypeface(Typeface.DEFAULT_BOLD)
+                                badge.setTextColor(_m3_jint(fg))
+                                badge.setBackground(_m3_shape(bg, 999.0, 0))
+                                badge.setPadding(dp(12), dp(4), dp(12), dp(4))
+                                blp = LLP(-2, -2)
+                                blp.bottomMargin = dp(8)
+                                root.addView(badge, blp)
+
+                                title_tv = TextView(act)
+                                title_tv.setText(str(c))
+                                title_tv.setTextSize(16.0)
+                                title_tv.setTypeface(Typeface.DEFAULT_BOLD)
+                                title_tv.setTextColor(_m3_jint(pal["onSurface"]))
+                                tlp = LLP(-1, -2)
+                                tlp.bottomMargin = dp(10)
+                                root.addView(title_tv, tlp)
+
+                                sv = ScrollView(act)
+                                sv.setBackground(_m3_shape(pal["surfaceContainerLow"], 16.0, pal["outlineVariant"]))
+                                sv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                                code_tv = TextView(act)
+                                code_tv.setText(str(s or ""))
+                                code_tv.setTextSize(11.5)
+                                code_tv.setTypeface(Typeface.MONOSPACE)
+                                code_tv.setTextColor(_m3_jint(pal["onSurface"]))
+                                code_tv.setTextIsSelectable(True)
+                                sv.addView(code_tv)
+                                root.addView(sv, LLP(-1, dp(240)))
+                                b.set_view(root)
+                            else:
+                                b.set_title(f"Зависание {d} мс — {c}")
+                                b.set_message(f"Виновник: {c}\nДлительность: {d} мс\n\nСтек вызовов:\n{s}")
+                            b.set_positive_button(self._t("Закрыть"), None)
                             b.show()
                         except Exception as e:
                             _log(f"MaxTrace: alert error: {e}")
@@ -26545,6 +26785,84 @@ class Plugin(BasePlugin):
             return self._author_helper.prepend_settings(items)
         return items
 
+    def _ui_build_m3_dashboard_payload(self):
+        culprits_out = []
+        try:
+            self._ui_refresh_pending()
+        except Exception:
+            pass
+        try:
+            cards = self._ui_collect_culprits() or []
+            for c in cards[:80]:
+                culprits_out.append({
+                    "label": str(c.get("label", "") or ""),
+                    "culprit": str(c.get("culprit", "?") or "?"),
+                    "reason": str(c.get("reason", "") or ""),
+                    "when": str(self._ui_when(c.get("ts", 0)) or ""),
+                    "conf": str(c.get("conf", "") or ""),
+                    "where": str(c.get("where", "") or ""),
+                    "event_scope": str(c.get("event_scope", "history") or "history"),
+                    "alert_level": str(c.get("alert_level", "alarm") or "alarm"),
+                })
+        except Exception:
+            pass
+        mem_out = None
+        try:
+            snap = native_mem_snapshot(top=15)
+            if snap:
+                top_list = []
+                for kv in (snap.get("top") or []):
+                    try:
+                        pid = kv[0]
+                        if pid == "⟨untagged⟩":
+                            continue
+                        mb = int(kv[1]) / 1048576.0
+                        if mb < 0.01:
+                            continue
+                        top_list.append({"name": self._ui_pretty_plugin(pid), "mb": round(mb, 2)})
+                    except Exception:
+                        pass
+                mem_out = {
+                    "total_mb": round(snap.get("total", 0) / 1048576.0, 2),
+                    "direct_mb": round(snap.get("direct_live_total", 0) / 1048576.0, 2),
+                    "top": top_list,
+                }
+        except Exception:
+            pass
+        return json.dumps({"culprits": culprits_out, "memory": mem_out}, ensure_ascii=False)
+
+    def _ui_open_m3_dashboard(self, *args, **kwargs):
+        if not _DEX.is_loaded():
+            try:
+                from ui.bulletin import BulletinHelper
+                BulletinHelper.show_info(self._t("DEX-модуль ещё не загружен"))
+            except Exception:
+                pass
+            return
+        try:
+            def _on_refresh():
+                def _bg():
+                    try:
+                        payload = self._ui_build_m3_dashboard_payload()
+                        _DEX.call("pyUpdateDashboard", payload)
+                    except Exception:
+                        pass
+                threading.Thread(target=_bg, name="maxtrace-m3-refresh", daemon=True).start()
+            _DEX.call(
+                "pySetDashboardCallbacks",
+                _wg_runnable(_on_refresh),
+                _wg_runnable(lambda: self._ui_send_logs()),
+                _wg_runnable(lambda: self._ui_clear(_close=False)),
+            )
+        except Exception as e:
+            _log("MaxTrace M3 callbacks err: %s" % e)
+        try:
+            payload = self._ui_build_m3_dashboard_payload()
+            is_ru = (_cd_lang() == "ru")
+            _DEX.call("pyOpenDashboard", payload, bool(is_ru))
+        except Exception as e:
+            _log("MaxTrace M3 open err: %s" % e)
+
     def _inner_create_settings(self):
         if not _UI_OK: return []
         try:
@@ -26553,6 +26871,7 @@ class Plugin(BasePlugin):
             pass
         rows = [Header(text=self._t("🔎 Кто виноват в проблемах"))]
 
+        rows.append(Text(text=self._t("Панель диагностики MaxTrace (Material You)"), subtext=self._t("Единый M3-дашборд: виновники, фризы, утечки, сеть, потоки и память"), icon="msg_stats", accent=True, on_click=self._ui_open_m3_dashboard))
         rows.append(Text(text=self._t(" Покажи виновников"), icon="msg_report", accent=True, create_sub_fragment=self._ui_culprits_subpage))
         rows.append(Text(text=self._t("⏱ Зависания UI (Watchdog)"), icon="msg_block", accent=True, create_sub_fragment=self._ui_lags_subpage))
         rows.append(Text(text=self._t("🩸 Утечки экранов (Live)"), icon="msg_retry", accent=True, create_sub_fragment=self._ui_screen_leaks_subpage))
