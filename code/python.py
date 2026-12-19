@@ -1,7 +1,7 @@
 import os, time, threading, json, re, weakref, hashlib, select, collections
 from base_plugin import BasePlugin, MethodHook
 from hook_utils import find_class
-from java import jclass
+from java import jclass, jint
 from java.io import File
 
 try:
@@ -102,7 +102,7 @@ except Exception:
 
 __id__ = "MaxTrace"
 __name__ = "MaxTrace"
-__version__ = "1.2.0"
+__version__ = "1.2.3"
 _CULPRIT_DETECTOR_SELF_MARKER = "CULPRIT_DETECTOR_SELF_MARKER_v1"
 __description__ = "MaxTrace — мощный детектор утечек, лагов и багов других плагинов (безопасная версия Culprit Detector [thx chestertech])"
 __author__ = "@itNotMax - @MaxExteraPlugins"
@@ -1465,6 +1465,13 @@ def _b27_write_leak(owner, by_desc, age_ms, count):
             except Exception: cur = []
         cur.append(rec)
         _atomic_json_write(p, cur, _LEAK_FAILS_MAX)
+        _report_to_java_store(
+            "leak", "high", rec.get("culprit", "Unknown"),
+            "Утечка View после выгрузки",
+            str(rec.get("reason") or ""),
+            "Удаляйте добавленные WindowManager/ViewGroup view при on_plugin_unload.",
+            str(rec.get("where") or ""), "", rec.get("ts") or 0
+        )
     except Exception: pass
     finally:
         try: _PERSIST_IO_LOCK.release()
@@ -3505,10 +3512,10 @@ def _app_priv_dir():
         ctx = _app_context()
         if ctx is not None:
             base = None
-            try: base = ctx.getCacheDir().getAbsolutePath()
+            try: base = ctx.getFilesDir().getAbsolutePath()
             except Exception: base = None
             if not base:
-                try: base = ctx.getFilesDir().getAbsolutePath()
+                try: base = ctx.getCacheDir().getAbsolutePath()
                 except Exception: base = None
             if base:
                 jd = File(base, "culprit_tmp")
@@ -4813,6 +4820,15 @@ def _send_logs_collect(base_path, mirror_paths):
                 skip(name, "symlink")
             elif os.path.isdir(path):
                 walk(path, name+"/", True)
+    try:
+        ctx = _app_context()
+        if ctx is not None:
+            fdir = ctx.getFilesDir().getAbsolutePath()
+            mt_dir = os.path.realpath(os.path.join(fdir, "maxtrace_reports"))
+            if os.path.isdir(mt_dir):
+                walk(mt_dir, "maxtrace_reports/", True)
+    except Exception:
+        pass
     return entries, dict(limits=limits, selected_files=len(entries), selected_bytes=byte_total,
         scanned_entries=visited, skipped=skipped, skipped_list_truncated=len(skipped)>=256,
         snapshot_atomic=False, scope="detector folder and known detector-private tester subtrees")
@@ -4941,8 +4957,10 @@ def _upd_should_clear():
         _log("update-clear: marker write err: %s" % e)
         return False
     if old_t is None or new_t is None:
+        return False
+    if old_t < (1, 2, 0) and new_t >= (1, 2, 0):
         return True
-    return new_t > old_t
+    return False
 
 def _ui_wipe_logs(keep_live=False):
     import os
@@ -6109,6 +6127,25 @@ def _record_load_fail(scoped_pid, thr, where):
 _PERSIST_IO_LOCK = __import__("threading").Lock()
 
 
+def _report_to_java_store(cat, sev, culprit, title, reason, advice="", where="", details="", ts=0):
+    try:
+        if not _DEX.is_loaded():
+            return
+        payload = json.dumps({
+            "ts": int(ts or time.time() * 1000),
+            "cat": str(cat or "err"),
+            "sev": str(sev or "high"),
+            "culprit": str(culprit or "Unknown"),
+            "title": str(title or "Plugin Issue"),
+            "reason": str(reason or ""),
+            "advice": str(advice or ""),
+            "where": str(where or ""),
+            "details": str(details or "")
+        }, ensure_ascii=False)
+        _DEX.call("pyReportIssue", payload)
+    except Exception:
+        pass
+
 def _persist_append(path, rec, max_n, log_tag=None):
     if not path:
         if log_tag: _log("%s: нет пути -- пропуск" % log_tag)
@@ -6122,6 +6159,21 @@ def _persist_append(path, rec, max_n, log_tag=None):
             except Exception: cur = []
         cur.append(rec)
         _atomic_json_write(path, cur, max_n)
+        try:
+            if isinstance(rec, dict) and rec.get("culprit"):
+                _bn = os.path.basename(str(path))
+                _cat = "crash"
+                if "anr" in _bn or "stall" in _bn: _cat = "lag"
+                elif "leak" in _bn or "retain" in _bn or "oom" in _bn or "ref" in _bn: _cat = "leak"
+                elif "flood" in _bn: _cat = "network"
+                _title = str(rec.get("exc_cls") or rec.get("event_type") or _bn)
+                _rsn = str(rec.get("reason") or rec.get("exc_msg") or "")
+                _wh = str(rec.get("py_file") or rec.get("where") or "")
+                _st = rec.get("stack")
+                _det = "\n".join(_st) if isinstance(_st, list) else str(_st or "")
+                _report_to_java_store(_cat, "high", rec.get("culprit"), _title, _rsn, "", _wh, _det, rec.get("ts") or 0)
+        except Exception:
+            pass
         if log_tag: _log("%s: zapisano %d zapisej -> %s" % (log_tag, min(len(cur), max_n), os.path.basename(path)))
     except Exception as e:
         if log_tag: _log("%s err: %s: %s" % (log_tag, type(e).__name__, e))
@@ -6654,6 +6706,14 @@ def _persist_hook_fail(rec):
         except Exception: pass
         cur.append(rec)
         _atomic_json_write(p, cur, _HOOK_FAILS_MAX)
+        _report_to_java_store(
+            "crash", "high", rec.get("culprit", "Unknown"),
+            "Сбой в Xposed-хуке: " + str(rec.get("exc_cls") or "Exception"),
+            str(rec.get("reason") or ""),
+            "Исключение внутри Xposed-хука нарушает работу интерфейса клиента.",
+            str(rec.get("py_file") or rec.get("where") or "executeHook"),
+            str(rec.get("exc_msg") or ""), rec.get("ts") or 0
+        )
     except Exception: pass
     finally:
         try: _PERSIST_IO_LOCK.release()
@@ -10143,7 +10203,9 @@ def _b41_plugin_objects(pid, with_funcs=False):
     return mods, clss
 
 def _b41_pend():
-    return _xrl_shared("b41_retain_pending", dict, lambda o: isinstance(o, dict))
+    if "_xrl_shared" in globals():
+        return _xrl_shared("b41_retain_pending", dict, lambda o: isinstance(o, dict))
+    return globals().setdefault("_B41_RETAIN_PENDING", {})
 
 _TJ_UNLOAD_WIN_MS = 900000
 def _tg_recent_unload(pid):
@@ -20960,6 +21022,15 @@ def _persist_anr_fail(rec):
             except Exception: cur = []
         cur.append(rec)
         _atomic_json_write(p, cur, 20)
+        _report_to_java_store(
+            "lag", "critical" if (rec.get("stalled_ms") or rec.get("duration_ms") or 0) >= 1000 else "high",
+            rec.get("culprit", "Unknown"),
+            f"Зависание интерфейса ({rec.get('stalled_ms') or rec.get('duration_ms') or 0} мс)",
+            str(rec.get("reason") or ""),
+            "Главный поток был заблокирован. Перенесите тяжёлую работу в фоновый поток.",
+            str(rec.get("where") or ""), "\n".join(rec.get("stack") or []) if isinstance(rec.get("stack"), list) else str(rec.get("stack") or ""),
+            rec.get("ts") or 0
+        )
         _log("Block#20: anr verdict zapisan (%d zapisej) -> %s" % (len(cur), _ANR_FILE_NAME))
     except Exception as e:
         _log("Block#20: verdict persist err: %s: %s" % (type(e).__name__, e))
@@ -24091,7 +24162,7 @@ def _dex_sync_loop(plugin):
                 _log(f"MaxTrace: dex sync loop err: {e}")
             except Exception:
                 pass
-        if stop_ev.wait(10.0):
+        if stop_ev.wait(3.0):
             break
 
 
@@ -24099,6 +24170,15 @@ class Plugin(BasePlugin):
     def on_app_event(self, event_type):
         if hasattr(self, "_author_helper"):
             self._author_helper.on_event(event_type)
+        try:
+            if _DEX.is_loaded():
+                ev = str(event_type or "").upper()
+                if ev.endswith("START") or ev.endswith("RESUME"):
+                    _DEX.call("pySetForeground", True)
+                elif ev.endswith("STOP") or ev.endswith("PAUSE"):
+                    _DEX.call("pySetForeground", False)
+        except Exception:
+            pass
 
     def _install_invasive_hooks(self):
         if globals().get("_SAFE_MODE"):
@@ -24109,12 +24189,48 @@ class Plugin(BasePlugin):
     def on_plugin_load(self):
         self._author_helper = AuthorChannelHelper(self, icon_sticker=globals().get("__icon__", "MaxExteraPluginsStickers/1"))
         self._author_helper.on_load()
+        self._exec_unhooks = []; self._execcb_unhooks = []; self._load_unhooks = []; self._loader_unhooks = []; self._appevent_unhooks = []; self._psa_unhooks = []
+        self._startup_stop = threading.Event()
+        globals()["_CP_LIFECYCLE"] = "loading"
+
+        def _deferred_init():
+            try:
+                if self._startup_stop.wait(2.5):
+                    return
+                if globals().get("_CP_LIFECYCLE") == "unloading":
+                    return
+                self._heavy_on_plugin_load()
+            except Exception as _eh:
+                try:
+                    _log(f"MaxTrace: deferred init err: {_eh}")
+                except Exception:
+                    pass
+
+        self._startup_thread = threading.Thread(target=_deferred_init, name="MaxTrace-Init", daemon=True)
+        self._startup_thread.start()
+
+    def _heavy_on_plugin_load(self):
         try:
             _DEX.load()
-            _DEX.call("pyInit", True, True, 500)
-            _log("MaxTrace: DEX layer (Thread-attribution, UI Watchdog, Screen leaks, UEH crash tracer) activated")
+            if _DIR:
+                _DEX.call("pySetExternalDir", str(_DIR))
+            _thrs = [150, 250, 500, 750]
+            try:
+                _ti = int(self.get_setting("mt_threshold_idx", 1))
+                _thr_ms = _thrs[_ti] if 0 <= _ti < len(_thrs) else 250
+            except Exception:
+                _thr_ms = 250
+            _tr_scr = bool(self.get_setting("mt_track_screens", True))
+            _tr_lag = bool(self.get_setting("mt_track_lags", True))
+            _tr_cpu = bool(self.get_setting("mt_track_cpu", True))
+            _tr_fps = bool(self.get_setting("mt_track_fps", True))
+            _DEX.call("pyInit", _tr_scr, _tr_lag, jint(_thr_ms))
+            _DEX.call("pyUpdateProfilerConfig", _tr_scr, _tr_lag, jint(_thr_ms), _tr_cpu, _tr_fps)
+            _log("MaxTrace: DEX layer v1.2.2 (Profiler, Store, M3 UI) activated")
         except Exception as _edex:
             _log(f"MaxTrace: DEX init error: {_edex}")
+        if self._startup_stop.is_set() or globals().get("_CP_LIFECYCLE") == "unloading":
+            return
         try:
             _b6_clear_unavailable_marker(_OOM_TRIM_UNAVAIL_NAME)
             _b6_clear_unavailable_marker(_OOM_LOWMEM_UNAVAIL_NAME)
@@ -24343,6 +24459,8 @@ class Plugin(BasePlugin):
             except Exception as _ewp: _log("update-clear: idx re-persist err: %s" % _ewp)
 
     def on_plugin_unload(self):
+        if hasattr(self, "_startup_stop") and self._startup_stop is not None:
+            self._startup_stop.set()
         if hasattr(self, "_author_helper"):
             self._author_helper.on_unload()
         try:
@@ -24657,7 +24775,8 @@ class Plugin(BasePlugin):
         except Exception as _ecf:
             _log(f"boot cb-fail read err: {_ecf}")
         try:
-            futfails = _read_and_clear_fut_fails()
+            _fn_fut = globals().get("_read_and_clear_fut_fails")
+            futfails = _fn_fut() if callable(_fn_fut) else []
             if futfails:
                 _log("===== FUTURE FAILURES IN PREVIOUS SESSION (%d) =====" % len(futfails))
                 for fr in futfails:
@@ -24667,7 +24786,8 @@ class Plugin(BasePlugin):
         except Exception as _eff:
             _log(f"boot fut-fail read err: {_eff}")
         try:
-            asyncfails = _read_and_clear_async_fails()
+            _fn_async = globals().get("_read_and_clear_async_fails")
+            asyncfails = _fn_async() if callable(_fn_async) else []
             if asyncfails:
                 _log("===== ASYNCIO FAILURES IN PREVIOUS SESSION (%d) =====" % len(asyncfails))
                 for ar in asyncfails:
@@ -24677,7 +24797,8 @@ class Plugin(BasePlugin):
         except Exception as _eaf:
             _log(f"boot async-fail read err: {_eaf}")
         try:
-            pyerrfails = _read_and_clear_pyerr_fails()
+            _fn_pyerr = globals().get("_read_and_clear_pyerr_fails")
+            pyerrfails = _fn_pyerr() if callable(_fn_pyerr) else []
             if pyerrfails:
                 _log("===== JNI-BOUNDARY PY-EXCEPTION FAILURES IN PREVIOUS SESSION (%d) =====" % len(pyerrfails))
                 for pr in pyerrfails:
@@ -24707,7 +24828,8 @@ class Plugin(BasePlugin):
         except Exception as _egf:
             _log(f"boot gate-fail read err: {_egf}")
         try:
-            dfails = _read_and_clear_dispatch()
+            _fn_disp = globals().get("_read_and_clear_dispatch")
+            dfails = _fn_disp() if callable(_fn_disp) else []
             if dfails:
                 _log("===== HOST-DISPATCH FAILURES IN PREVIOUS SESSION (%d) =====" % len(dfails))
                 for dr in dfails:
@@ -25319,7 +25441,8 @@ class Plugin(BasePlugin):
         ("client_leak.json",          "ПОДОЗРЕНИЕ НА РОСТ ПАМЯТИ", "📈", "Наблюдаемый рост памяти процесса; утечка и её причина не доказаны", None),
         ("client_objects_leak.json",  "УТЕЧКА ОБЪЕКТОВ (клиент)", "🧩", "живые экземпляры классов клиента растут после GC (утечка фрагментов/объектов)", None),
         ("queue_retention_verdict.json", "УДЕРЖАНИЕ ЗАКРЫТОГО ЭКРАНА В ОЧЕРЕДИ", "🧷", "Очередь удерживает закрытый экран; причина краша не установлена", None),
-        ("nc_observers_leak.json",    "УТЕЧКА ПОДПИСЧИКОВ NotificationCenter", "📡", "число подписок NotificationCenter одного класса растёт (утёкший observer)", None),
+        ("nc_observers_leak.json",    "Утечка подписчиков NotificationCenter", "", "число активных подписок NotificationCenter плагина растёт", None),
+        ("network_flood_warning.json", "Сетевой флуд (риск FloodWait)", "", "плагин отправляет слишком много сетевых запросов в минуту", None),
         ("client_screen_retained.json", 'ЭКРАН ЖИВ ПОСЛЕ ЗАПРОСОВ GC', "\U0001f5bc", "экран наблюдается после запросов GC; сильный путь удержания не подтверждён", None),
         ("client_cache_growth.json",   "РОСТ КЭША КЛИЕНТА", "\U0001f5c4", "словари/кэши клиента только растут (MessagesController, ImageLoader)", None),
         ("self_overhead.json",        "НАГРУЗКА ОТ ДЕТЕКТОРА", "🩺", "детектор сам тормозит UI (self-overhead) — авто-деградация", None),
@@ -25369,7 +25492,7 @@ class Plugin(BasePlugin):
             presentation = _event_presentation(d, fname)
             if presentation.get("omit") or _restart_kind(d) == "benign": return None
             if gate and not any(bool(d.get(g)) for g in gate): return None
-            if fname in ("client_lowmem.json", "client_trim_unavailable.json", "client_lowmem_unavailable.json"): return None
+            if fname in ("client_trim_unavailable.json", "client_lowmem_unavailable.json"): return None
             if fname == "self_overhead.json":
                 try:
                     _dl = d.get("degrade_level") or 0
@@ -25564,6 +25687,10 @@ class Plugin(BasePlugin):
                 try: self.on_plugin_unload()
                 except Exception as _eu: _log("reset: unload err: %s" % _eu)
                 import os
+                try:
+                    if _DEX.is_loaded():
+                        _DEX.call("pyClearAllPersistent")
+                except Exception: pass
                 removed = _ui_wipe_logs()   # 
                 global _RECENT_VERDICTS, _B23_BYTES, _B23_COUNT, _B23_PEAK, _B23_OOM, _B23_RING
                 global _B28_HOOK_HITS, _LEAK_SEG_RING, _DIRECT_TOTAL, _DIRECT_UNTAGGED
@@ -25695,20 +25822,20 @@ class Plugin(BasePlugin):
                 leaks = json.loads(str(raw_leaks))
                 if leaks:
                     p_leak = _leak_verdict_path()
+                    leak_recs = []
                     for lk in leaks:
                         cls_name = lk.get("className", "")
                         sec = lk.get("elapsedSec", 0)
                         ts = lk.get("destroyTime") or int(time.time() * 1000)
-
-                        culprit = "unknown"
-                        if "com.exteraplugins." in cls_name:
-                            parts = cls_name.split(".")
-                            culprit = "Plugin: " + parts[2] if len(parts) >= 3 else cls_name
-                        elif "plugins." in cls_name:
-                            parts = cls_name.split(".")
-                            culprit = "Plugin: " + parts[1] if len(parts) >= 2 else cls_name
-
-                        rec = {
+                        culprit = lk.get("culprit") or "unknown"
+                        if culprit == "unknown" or not culprit:
+                            if "com.exteraplugins." in cls_name:
+                                parts = cls_name.split(".")
+                                culprit = "Plugin: " + parts[2] if len(parts) >= 3 else cls_name
+                            elif "plugins." in cls_name:
+                                parts = cls_name.split(".")
+                                culprit = "Plugin: " + parts[1] if len(parts) >= 2 else cls_name
+                        leak_recs.append({
                             "had_leak": True,
                             "culprit": culprit,
                             "src": "java-weakref-watcher",
@@ -25720,9 +25847,9 @@ class Plugin(BasePlugin):
                             "elapsed_sec": sec,
                             "ts": ts,
                             "event_type": "screen_leak"
-                        }
-                        if p_leak:
-                            _atomic_json_write(p_leak, rec)
+                        })
+                    if p_leak and leak_recs:
+                        _atomic_json_write(p_leak, leak_recs[-20:])
         except Exception as e:
             _log(f"MaxTrace: sync leaks error: {e}")
 
@@ -25768,12 +25895,22 @@ class Plugin(BasePlugin):
                 if nc_data:
                     p_nc = _data_path("nc_observers_leak.json")
                     if p_nc:
-                        _atomic_json_write(p_nc, {
-                            "ts": int(time.time() * 1000),
-                            "event_type": "nc_observers_details",
-                            "detector_version": __version__,
-                            "observers_by_plugin": nc_data
-                        })
+                        nc_list = []
+                        for p_name, ev_map in nc_data.items():
+                            tot = sum(int(v) for v in ev_map.values() if isinstance(v, (int, float)))
+                            if tot >= 10:
+                                nc_list.append({
+                                    "ts": int(time.time() * 1000),
+                                    "culprit": p_name,
+                                    "confidence": "medium",
+                                    "event_type": "nc_observers_details",
+                                    "reason": f"Активных подписок NotificationCenter: {tot}",
+                                    "where": ", ".join(f"{k}:{v}" for k, v in sorted(ev_map.items(), key=lambda x: -x[1])[:5]),
+                                    "detector_version": __version__,
+                                    "observers_by_plugin": ev_map
+                                })
+                        if nc_list:
+                            _atomic_json_write(p_nc, nc_list)
         except Exception as e:
             _log(f"MaxTrace: sync nc observers error: {e}")
 
@@ -25829,7 +25966,7 @@ class Plugin(BasePlugin):
 
     def _ui_clipboard_put(self, label, text):
         try:
-            from java import jclass
+            from java import jclass, jint
             Context = jclass("android.content.Context")
             ClipData = jclass("android.content.ClipData")
             AppLoader = jclass("org.telegram.messenger.ApplicationLoader")
@@ -26045,7 +26182,7 @@ class Plugin(BasePlugin):
                 def _put():
                     txt_path = None
                     try:
-                        from java import jclass
+                        from java import jclass, jint
                         from java.io import File as _File
                         AppLoader = jclass("org.telegram.messenger.ApplicationLoader")
                         ctx = AppLoader.applicationContext
@@ -26090,7 +26227,7 @@ class Plugin(BasePlugin):
             except Exception:
                 pass
         try:
-            from java import jclass
+            from java import jclass, jint
             from java.io import File as _File, FileInputStream, FileOutputStream
             from java.util.zip import ZipOutputStream, ZipEntry
 
@@ -26276,7 +26413,7 @@ class Plugin(BasePlugin):
             _note("show_error", self._t("Не удалось открыть «Поделиться»: %s") % str(e)[:40])
 
     def _ui_share_file(self, path, mime, subject, chooser_title):
-        from java import jclass
+        from java import jclass, jint
         from java.io import File as _File
         f = _File(path)
         AppLoader = jclass("org.telegram.messenger.ApplicationLoader")
@@ -26416,7 +26553,7 @@ class Plugin(BasePlugin):
             except Exception:
                 pass
         if shown == 0:
-            rows.append(Text(text=self._t("✅ Пусто"), icon="msg_info"))
+            rows.append(Text(text=self._t("Пусто"), icon="msg_info"))
         return rows
 
     def _ui_watchdog_subpage(self):
@@ -26497,7 +26634,7 @@ class Plugin(BasePlugin):
         if _flt_human:
             rows.append(Divider(text=self._t("Активен фильтр: %s") % _flt_human))
         if not cards:
-            rows.append(Text(text=self._t("✅ Чисто — виновники не найдены"), icon="msg_info", accent=True))
+            rows.append(Text(text=self._t("Чисто — виновники не найдены"), icon="msg_info", accent=True))
             rows.append(Divider(text="%s %s %s" % (self._t("Если приложение крашнется, зависнет"), self._t("или съест память — здесь появится"), self._t("бажный плагин с понятным описанием."))))
         else:
             shown = cards[:50]
@@ -26560,14 +26697,14 @@ class Plugin(BasePlugin):
     
     def _ui_lags_subpage(self):
         if not _UI_OK: return []
-        items = [Header(text=self._t("⏱ Зависания UI (Watchdog)"))]
+        items = [Header(text=self._t("Зависания UI (Watchdog)"))]
         raw_json = _DEX.call("pyGetLagsJson") if _DEX.is_loaded() else None
         lags = []
         if raw_json:
             try: lags = json.loads(str(raw_json))
             except Exception: pass
         if not lags:
-            items.append(Text(text=self._t("✅ Зависаний не зафиксировано"), icon="msg_info"))
+            items.append(Text(text=self._t("Зависаний не зафиксировано"), icon="msg_info"))
         else:
             for record in reversed(lags):
                 dur = record.get("durationMs", 0)
@@ -26659,7 +26796,7 @@ class Plugin(BasePlugin):
 
     def _ui_threads_subpage(self):
         if not _UI_OK: return []
-        items = [Header(text=self._t("🧵 Атрибуция потоков по плагинам"))]
+        items = [Header(text=self._t("Потоки плагинов"))]
         raw_json = _DEX.call("pyGetThreadStatsJson") if _DEX.is_loaded() else None
         threads = {}
         if raw_json:
@@ -26674,7 +26811,7 @@ class Plugin(BasePlugin):
 
     def _ui_nc_observers_subpage(self):
         if not _UI_OK: return []
-        items = [Header(text=self._t("📡 Подписчики NotificationCenter"))]
+        items = [Header(text=self._t("Подписчики NotificationCenter"))]
         raw_json = _DEX.call("pyGetNotificationDetailsJson") if _DEX.is_loaded() else None
         data = {}
         if raw_json:
@@ -26692,7 +26829,7 @@ class Plugin(BasePlugin):
 
     def _ui_network_stats_subpage(self):
         if not _UI_OK: return []
-        items = [Header(text=self._t("🌐 Сетевые запросы плагинов (ConnectionsManager)"))]
+        items = [Header(text=self._t("Сетевые запросы плагинов"))]
         raw_json = _DEX.call("pyGetNetworkStatsJson") if _DEX.is_loaded() else None
         data = {}
         if raw_json:
@@ -26712,7 +26849,7 @@ class Plugin(BasePlugin):
 
     def _ui_screen_leaks_subpage(self):
         if not _UI_OK: return []
-        items = [Header(text=self._t("🩸 Утечки экранов (WeakReference)"))]
+        items = [Header(text=self._t("Утечки экранов (WeakReference)"))]
         def do_force_gc(*args, **kwargs):
             try:
                 if _DEX.is_loaded():
@@ -26803,6 +26940,7 @@ class Plugin(BasePlugin):
                     "where": str(c.get("where", "") or ""),
                     "event_scope": str(c.get("event_scope", "history") or "history"),
                     "alert_level": str(c.get("alert_level", "alarm") or "alarm"),
+                    "ts_ms": int((c.get("ts_sort") or 0) * 1000) if (c.get("ts_sort") or 0) < 1e11 else int(c.get("ts_sort") or 0),
                 })
         except Exception:
             pass
@@ -26863,26 +27001,73 @@ class Plugin(BasePlugin):
         except Exception as e:
             _log("MaxTrace M3 open err: %s" % e)
 
+    def _mt_sync_profiler_cfg(self, *_):
+        try:
+            if not _DEX.is_loaded():
+                return
+            thrs = [150, 250, 500, 750]
+            try:
+                ti = int(self.get_setting("mt_threshold_idx", 1))
+                thr_ms = thrs[ti] if 0 <= ti < len(thrs) else 250
+            except Exception:
+                thr_ms = 250
+            _DEX.call(
+                "pyUpdateProfilerConfig",
+                bool(self.get_setting("mt_track_screens", True)),
+                bool(self.get_setting("mt_track_lags", True)),
+                jint(thr_ms),
+                bool(self.get_setting("mt_track_cpu", True)),
+                bool(self.get_setting("mt_track_fps", True)),
+            )
+        except Exception:
+            pass
+
+    def _mt_summary_subtext(self):
+        try:
+            if _DEX.is_loaded():
+                raw = _DEX.call("pyGetSummaryJson")
+                if raw:
+                    d = json.loads(str(raw))
+                    return f"FPS: {d.get('fps', 0)} · Инциденты: {d.get('incidentsCount', 0)} · Фризы: {d.get('lagsCount', 0)} · Java: {d.get('javaUsedMb', 0)} МБ"
+        except Exception:
+            pass
+        return self._t("Единый M3-центр диагностики: краши, фризы, CPU, аудит хуков и утечки")
+
     def _inner_create_settings(self):
         if not _UI_OK: return []
         try:
             self._ui_refresh_pending()
         except Exception:
             pass
-        rows = [Header(text=self._t("🔎 Кто виноват в проблемах"))]
+        rows = [Header(text=self._t("Центр диагностики MaxTrace"))]
 
-        rows.append(Text(text=self._t("Панель диагностики MaxTrace (Material You)"), subtext=self._t("Единый M3-дашборд: виновники, фризы, утечки, сеть, потоки и память"), icon="msg_stats", accent=True, on_click=self._ui_open_m3_dashboard))
-        rows.append(Text(text=self._t(" Покажи виновников"), icon="msg_report", accent=True, create_sub_fragment=self._ui_culprits_subpage))
-        rows.append(Text(text=self._t("⏱ Зависания UI (Watchdog)"), icon="msg_block", accent=True, create_sub_fragment=self._ui_lags_subpage))
-        rows.append(Text(text=self._t("🩸 Утечки экранов (Live)"), icon="msg_retry", accent=True, create_sub_fragment=self._ui_screen_leaks_subpage))
-        rows.append(Text(text=self._t("📡 Подписчики NotificationCenter"), icon="msg_bot", accent=True, create_sub_fragment=self._ui_nc_observers_subpage))
-        rows.append(Text(text=self._t("🌐 Сетевая активность плагинов"), icon="msg_share", accent=True, create_sub_fragment=self._ui_network_stats_subpage))
-        rows.append(Text(text=self._t("🧵 Атрибуция потоков плагинов"), icon="msg_bot", accent=True, create_sub_fragment=self._ui_threads_subpage))
-        rows.append(Text(text=self._t(" Память (снимок)"), icon="msg_stats", accent=True, create_sub_fragment=self._ui_memory_stats_subpage))
-        rows.append(Text(text=self._t(" Фильтр логов (logcat)"), icon="msg_info", accent=True, create_sub_fragment=self._ui_logfilter_subpage))
+        rows.append(Text(text=self._t("Открыть панель MaxTrace"), subtext=self._mt_summary_subtext(), icon="msg_stats", accent=True, on_click=self._ui_open_m3_dashboard))
+        rows.append(Divider())
+
+        rows.append(Header(text=self._t("Профайлер и сохранение")))
+        rows.append(Switch(key="mt_track_lags", text=self._t("Мониторинг фризов и зависаний UI"), default=True, subtext=self._t("Watchdog главного потока, runOnUIThread и хуки PluginsWatchdog"), icon="msg_block", on_change=self._mt_sync_profiler_cfg))
+        rows.append(Switch(key="mt_track_cpu", text=self._t("Мониторинг фонового CPU и батареи"), subtext=self._t("Отслеживать фоновые потоки, нагружающие процессор (/proc/self/task)"), default=True, icon="msg_bot", on_change=self._mt_sync_profiler_cfg))
+        rows.append(Switch(key="mt_track_fps", text=self._t("Счётчик FPS и просадок кадров"), subtext=self._t("Фиксация джанка (>24 мс / >100 мс) без плавающего оверлея"), default=True, icon="msg_stats", on_change=self._mt_sync_profiler_cfg))
+        if _UI_FLT_OK:
+            rows.append(_Selector(key="mt_threshold_idx", text=self._t("Порог фиксации фриза UI"), default=1, items=["150 ms", "250 ms", "500 ms", "750 ms"], icon="msg_recent", on_change=self._mt_sync_profiler_cfg))
+        rows.append(Switch(key="mt_track_screens", text=self._t("Отслеживать утечки экранов"), subtext=self._t("WeakReference контроль уничтоженных BaseFragment"), default=True, icon="msg_retry", on_change=self._mt_sync_profiler_cfg))
+        rows.append(Divider())
+
+        rows.append(Header(text=self._t("Разделы отчётов")))
+        rows.append(Text(text=self._t("Список инцидентов и виновников"), icon="msg_report", create_sub_fragment=self._ui_culprits_subpage))
+        rows.append(Text(text=self._t("Зависания UI (Watchdog)"), icon="msg_block", create_sub_fragment=self._ui_lags_subpage))
+        rows.append(Text(text=self._t("Утечки экранов (Live)"), icon="msg_retry", create_sub_fragment=self._ui_screen_leaks_subpage))
+        rows.append(Text(text=self._t("Подписчики NotificationCenter"), icon="msg_bot", create_sub_fragment=self._ui_nc_observers_subpage))
+        rows.append(Text(text=self._t("Сетевая активность плагинов"), icon="msg_share", create_sub_fragment=self._ui_network_stats_subpage))
+        rows.append(Text(text=self._t("Потоки плагинов"), icon="msg_bot", create_sub_fragment=self._ui_threads_subpage))
+        rows.append(Text(text=self._t("Память (снимок)"), icon="msg_stats", create_sub_fragment=self._ui_memory_stats_subpage))
+        rows.append(Text(text=self._t("Фильтр логов (logcat)"), icon="msg_info", create_sub_fragment=self._ui_logfilter_subpage))
+        rows.append(Divider())
+
+        rows.append(Header(text=self._t("Дополнительно")))
         rows.append(Switch(key="queue_retention_on", text=self._t("Диагностика удержания экранов в очереди"), default=False, subtext=self._t("Слабые снимки; адресные Java-фильтрованные proof-хуки до 180 с, без GC"), icon="msg_stats", on_change=self._q42_on_toggle))
         rows.append(Switch(key="hprof_on", text=self._t("Дамп Java-кучи (.hprof) при утечке"), default=True, subtext=self._t("Морозит процесс на секунды, десятки МБ; сжатие gzip, лимит 80 МБ"), icon="msg_download", on_change=self._b42_on_hprof_toggle))
-        rows.append(Switch(key="widget_on", text=self._t("Виджет виновников (оверлэй)"), default=False, subtext=self._t("Плавающая пилюля: количество виновников и карусель"), icon="msg_report", on_change=self._wg_on_toggle))
+        rows.append(Switch(key="widget_on", text=self._t("Виджет виновников (оверлэй)"), default=False, subtext=self._t("Плавающая пилюля поверх интерфейса"), icon="msg_report", on_change=self._wg_on_toggle))
         rows.append(Divider())
         rows.append(Text(f"v.{__version__}", icon="msg_info"))
         rows.append(Text(f"{__author__}", icon="msg_channel", on_click=self._open_tg_url("https://t.me/MaxExteraPlugins")))
