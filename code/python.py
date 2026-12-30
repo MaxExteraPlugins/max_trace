@@ -80,8 +80,12 @@ class DexBridge:
             if m_begin not in content or m_end not in content:
                 return b""
             block = content.split(m_begin, 1)[1].split(m_end, 1)[0]
-            lines = [l.strip()[1:].strip() for l in block.splitlines() if l.strip().startswith("#")]
-            raw_b64 = "".join(lines)
+            raw_b64 = ""
+            if "_DEX_PAYLOAD" in block:
+                import ast
+                for node in ast.parse(block.strip()).body:
+                    if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_DEX_PAYLOAD" for t in node.targets):
+                        raw_b64 = ast.literal_eval(node.value) or ""
             if not raw_b64:
                 return b""
             import zlib, base64
@@ -102,12 +106,12 @@ except Exception:
 
 __id__ = "MaxTrace"
 __name__ = "MaxTrace"
-__version__ = "1.2.4"
+__version__ = "1.2.11"
 _CULPRIT_DETECTOR_SELF_MARKER = "CULPRIT_DETECTOR_SELF_MARKER_v1"
-__description__ = "MaxTrace — мощный детектор утечек, лагов и багов других плагинов (безопасная версия Culprit Detector [thx chestertech])"
+__description__ = "MaxTrace — мощный детектор утечек, лагов и багов других плагинов [thx chestertech]"
 __author__ = "@itNotMax - @MaxExteraPlugins"
 __icon__ = "chestertech/15"
-__min_version__ = "12.10.6"
+__min_version__ = "13.1.1"
 __category__ = ["tools"]
 
 try:
@@ -255,7 +259,7 @@ _CD_EN = {
     "Новые — сверху. Нажмите на заголовок виновника, чтобы скопировать только его данные.": "Newest first. Tap a culprit's header to copy only its data.",
     "🔴 Найдено виновников: %d (показаны первые %d)": "🔴 Culprits found: %d (showing first %d)",
     "Виновник №%d": "Culprit #%d",
-    " Culprit Detector — ": " Culprit Detector — ",
+    " MaxTrace — ": " MaxTrace — ",
     "НАГРУЗКА ОТ ДЕТЕКТОРА": "DETECTOR OVERHEAD",
     "детектор сам тормозит UI (self-overhead) — авто-деградация": "the detector itself is slowing the UI (self-overhead) — auto-degrade",
     "деградация функций для спасения FPS": "degrading features to save FPS",
@@ -411,6 +415,46 @@ _CD_EN = {
     "Готовлю архив…": "Preparing archive…",
     "Файлов в архиве: %d": "Files in archive: %d",
     "Ошибка упаковки: %s": "Archive error: %s",
+    "Экспорт отчёта и логов": "Export report & logs",
+    "Сохранить и отправить архив с крашами и логами": "Save and share archive with crashes and logs",
+    "Мониторинг": "Monitoring",
+    "Фризы и зависания": "Freezes & stalls",
+    "Отслеживать подтормаживания интерфейса": "Track UI stutters and freezes",
+    "Нагрузка на процессор": "CPU usage",
+    "Искать фоновые потоки, садящие батарею": "Detect background threads draining battery",
+    "Плавность (FPS)": "Smoothness (FPS)",
+    "Считать кадры и просадки без оверлея": "Track frame rate and drops without overlay",
+    "Утечки памяти": "Memory leaks",
+    "Находить закрытые экраны, зависшие в памяти": "Detect closed screens retained in memory",
+    "Инструменты": "Tools",
+    "Отчёты и списки": "Reports & lists",
+    "Инциденты, фризы, утечки, сеть, потоки": "Incidents, stalls, leaks, network, threads",
+    "Дополнительные настройки": "Advanced settings",
+    "Порог фриза, фильтр логов, дампы памяти, оверлей": "Stall threshold, log filter, heap dumps, overlay",
+    "Порог фиксации фриза": "Stall threshold",
+    "Проверка очередей на удержание экранов": "Queue retention check",
+    "Короткие проверки удержания закрытых экранов очередями": "Short checks for closed screens held by queues",
+    "Дамп памяти (.hprof) при утечке": "Heap dump (.hprof) on leak",
+    "Записывает снимок памяти (может кратко притормозить клиент)": "Saves memory snapshot (may briefly pause the app)",
+    "Плавающий виджет виновников": "Floating culprit widget",
+    "Компактный оверлей поверх интерфейса": "Compact overlay on top of the app",
+    "Очистить сохранённые логи": "Clear saved logs",
+    "Очистить логи?": "Clear logs?",
+    "Все сохранённые краши, отчёты и логи будут удалены.": "All saved crashes, reports and logs will be deleted.",
+    "Отмена": "Cancel",
+    "Очистить": "Clear",
+    "Логи очищаются…": "Clearing logs…",
+    "Утечки экранов": "Screen leaks",
+    "Панель диагностики: краши, фризы, CPU и утечки": "Diagnostics dashboard: crashes, stalls, CPU and leaks",
+    "Центр диагностики MaxTrace": "MaxTrace Diagnostics",
+    "Открыть панель MaxTrace": "Open MaxTrace panel",
+    "Список инцидентов и виновников": "Incidents & culprits",
+    "Зависания UI (Watchdog)": "UI stalls (Watchdog)",
+    "Подписчики NotificationCenter": "NotificationCenter observers",
+    "Сетевая активность плагинов": "Plugin network activity",
+    "Потоки плагинов": "Plugin threads",
+    "Память (снимок)": "Memory (snapshot)",
+    "Фильтр логов (logcat)": "Log filter (logcat)",
     "Не удалось открыть «Поделиться»: %s": "Couldn't open share sheet: %s",
     "⚠️ Нативная библиотека не загружена": "⚠️ Native library not loaded",
     "Детект ANR/OOM и точная атрибуция по PID отключены — результаты ниже могут быть неполными. Пересобери и встрой libmaxtrace.so.": "ANR/OOM detection and precise PID attribution are off — results below may be incomplete. Rebuild and embed libmaxtrace.so.",
@@ -528,6 +572,12 @@ _NATIVE_CRASH_HISTORY_NAME = "native_crash_history.json"
 _NATIVE_CRASH_HISTORY_MAX = 32
 _CRASH_VERDICT_DURABLE_NAME = "crash_verdict_persisted.json"
 
+def _crash_verdict_durable_path():
+    return _data_path(_CRASH_VERDICT_DURABLE_NAME)
+
+def _native_crash_path():
+    return _data_path(_NATIVE_CRASH_VERDICT_NAME)
+
 
 
 
@@ -611,12 +661,36 @@ def _log_writer_ensure():
         _LOG_WRITER = t; t.start()
     except Exception:
         _LOG_WRITER = None
+def _prune_old_files(dir_path, prefix, suffix, keep):
+    try:
+        if not dir_path or keep <= 0:
+            return
+        names = [n for n in os.listdir(dir_path) if n.startswith(prefix) and n.endswith(suffix)]
+        if len(names) <= keep:
+            return
+        full = []
+        for n in names:
+            p = os.path.join(dir_path, n)
+            try:
+                full.append((os.path.getmtime(p), p))
+            except Exception:
+                pass
+        full.sort(key=lambda x: x[0])
+        for _, p in full[:-keep]:
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
 def _init_log():
     global _LOG_PATH, _LOG_WRITER_RUN
     _LOG_WRITER_RUN = True
     try:
         d = File(_DIR)
         if not d.exists(): d.mkdirs()
+        _prune_old_files(_DIR, "breadcrumb_", ".log", 25)
         _LOG_PATH = File(d, f"breadcrumb_{int(time.time())}.log").getAbsolutePath()
     except Exception: _LOG_PATH = None
     _log_writer_ensure()
@@ -4056,7 +4130,7 @@ def _moment_project_header(body, card):
     """Project legacy capture headers in memory; never modify historical log files."""
     if not isinstance(body, str) or not isinstance(card, dict): return body
     lines = body.splitlines()
-    if len(lines) < 3 or not lines[0].startswith("Culprit Detector"):
+    if len(lines) < 3 or not lines[0].startswith("MaxTrace"):
         return body
     lines[1] = "%s %s" % (card.get("emoji", ""), card.get("label", "-"))
     lines[2] = _cd_tr(card.get("actor_label", "Виноват: %s")) % card.get("culprit", "?")
@@ -4256,15 +4330,19 @@ def _moment_atomic_text_write(target, body):
     return False
 
 def _moment_write_text(target, body):
+    ok = False
     if _moment_atomic_text_write(target, body):
-        return True
-    try:
-        mp = _aw_mirror_path(target)
-        if mp and _moment_atomic_text_write(mp, body):
-            return True
-    except Exception:
-        pass
-    return False
+        ok = True
+    else:
+        try:
+            mp = _aw_mirror_path(target)
+            if mp and _moment_atomic_text_write(mp, body):
+                ok = True
+        except Exception:
+            pass
+    if ok and target and os.path.basename(target).startswith("culprit_moment_"):
+        _prune_old_files(os.path.dirname(target), "culprit_moment_", ".txt", 40)
+    return ok
 
 def _breadcrumb_slice(center_ms, pre_ms, post_ms, max_lines=400):
     path = _LOG_PATH
@@ -4515,7 +4593,7 @@ def _moment_capture_worker(key, base, label, emoji, culprit, center, rec=None):
                     _kz_retry = True
             except Exception:
                 pass
-        head = ["Culprit Detector — %s" % _cd_tr("логи момента"),
+        head = ["MaxTrace — %s" % _cd_tr("логи момента"),
                 "%s %s" % (emoji or "", _cd_tr(label) or "-"),
                 _cd_tr(_view.get("actor_label", "Виноват: %s")) % culprit,
                 _cd_tr("Когда: %s") % _moment_when(center),
@@ -4849,7 +4927,7 @@ def _send_logs_extras(names):
         for blob in (texts or []):
             allln.extend(blob.split("\n"))
         tail = allln[-1200:]
-        body = ("Culprit Detector send-logs current logcat\ncaptured=%s\nlines=%d\n%s\n" %
+        body = ("MaxTrace send-logs current logcat\ncaptured=%s\nlines=%d\n%s\n" %
                 (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), len(tail), "=" * 60)) + "\n".join(tail)
         _p = os.path.join(_DIR, "send_logs_current_logcat.txt")
         if _moment_write_text(_p, body):
@@ -23582,7 +23660,6 @@ def _wg_stop(join_s=2.0):
 # MaxExteraPlugins Shared Author & Channel Subscription Module
 # ============================================================
 class AuthorChannelHelper:
-    CONFIG_URL = "https://raw.githubusercontent.com/MaxExteraPlugins/config/main/links.json"
     GLOBAL_PREFS_NAME = "max_extera_plugins_global"
     HINT_TAG = "mep_sub_hint_cell"
 
@@ -23592,7 +23669,8 @@ class AuthorChannelHelper:
         "header": {"ru": "MaxExteraPlugins", "en": "MaxExteraPlugins"},
         "buttons": [
             {"title": {"ru": "Канал автора", "en": "Author's Channel"}, "icon": "msg_channel", "url": "https://t.me/MaxExteraPlugins"},
-            {"title": {"ru": "Сообщить о баге", "en": "Report a bug"}, "icon": "msg_help", "url": "https://t.me/MaxExteraBot"}
+            {"title": {"ru": "Сообщить о баге", "en": "Report a bug"}, "icon": "msg_help", "url": "https://t.me/MaxExteraBot"},
+            {"title": {"ru": "Исходный код", "en": "Source code"}, "icon": "msg_link", "url": "https://github.com/MaxExteraPlugins/max_trace"}
         ]
     }
 
@@ -23613,7 +23691,7 @@ class AuthorChannelHelper:
             lang = str(LocaleController.getInstance().getCurrentLocale().getLanguage() or "").lower()
             return lang in ("ru", "be", "uk", "kk")
         except Exception:
-            return True
+            return False
 
     @classmethod
     def tr(cls, key: str) -> str:
@@ -23715,8 +23793,8 @@ class AuthorChannelHelper:
         self._stopped = False
         self._not_sub_verified = False
         self._recheck_on_resume = False
-        self._load_remote_links_async()
         if not self._is_globally_dismissed() and not self._is_globally_subscribed():
+            self._ensure_channel_resolved_async()
             self._install_dialogs_hooks()
             self._check_initial_subscription_flow()
 
@@ -23758,50 +23836,17 @@ class AuthorChannelHelper:
         return True
 
     def _get_links(self) -> dict:
-        import json
-        raw = self._get_g_str("remote_links_cache", None)
-        if not raw:
-            raw = self.plugin.get_setting("remote_links_cache", None)
-        if raw:
-            try:
-                data = json.loads(str(raw))
-                if isinstance(data, dict):
-                    return data
-            except Exception:
-                pass
         return self.DEFAULT_LINKS
 
-    def _load_remote_links_async(self):
+    def _ensure_channel_resolved_async(self):
         def worker():
             try:
                 if self._stopped:
                     return
-                import time, urllib.request, json
-                now = int(time.time())
-                last_ts = self._get_g_long("remote_links_cache_ts", 0)
-                if not last_ts:
-                    last_ts = int(self.plugin.get_setting("remote_links_cache_ts", 0) or 0)
-                cached = self._get_g_str("remote_links_cache", None) or self.plugin.get_setting("remote_links_cache", None)
-                if now - last_ts < 21600 and cached:
-                    cid = self._get_g_long("resolved_channel_id", 0) or int(self.plugin.get_setting("resolved_channel_id", 0) or 0)
-                    if not cid:
-                        links = self._get_links()
-                        self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
-                    return
-                req = urllib.request.Request(self.CONFIG_URL, headers={"User-Agent": "MaxExteraPlugins"})
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    if resp.status == 200 and not self._stopped:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        if isinstance(data, dict):
-                            raw_str = json.dumps(data)
-                            self._set_g_str("remote_links_cache", raw_str)
-                            self._set_g_long("remote_links_cache_ts", now)
-                            try:
-                                self.plugin.set_setting("remote_links_cache", raw_str)
-                                self.plugin.set_setting("remote_links_cache_ts", now)
-                            except Exception:
-                                pass
-                            self._resolve_channel_in_telegram(data.get("channel_username", "MaxExteraPlugins"))
+                cid = self._get_g_long("resolved_channel_id", 0) or int(self.plugin.get_setting("resolved_channel_id", 0) or 0)
+                if not cid:
+                    links = self._get_links()
+                    self._resolve_channel_in_telegram(links.get("channel_username", "MaxExteraPlugins"))
             except Exception:
                 pass
         from client_utils import run_on_queue, EXTERNAL_NETWORK_QUEUE
@@ -24435,7 +24480,7 @@ class Plugin(BasePlugin):
             _upd_wiped = None
             try: print("[Culprit] update-clear err: %s" % _eup0)
             except Exception: pass
-        _init_log(); _log(f"Culprit Detector v{__version__} loading")
+        _init_log(); _log(f"MaxTrace v{__version__} loading")
         if _upd_wiped is not None:
             _log("update-clear: detector updated to v%s -> cleared %d old files before start" % (__version__, _upd_wiped))
         _b42_nc_reset()
@@ -24461,7 +24506,7 @@ class Plugin(BasePlugin):
         _selftest_registry()
         _load_native()
         if globals().get("_ABI_FAIL", False):
-            _log("Culprit Detector: ABI mismatch -- detector loaded but inert (+DT). Rebuild/embed current libmaxtrace.so (ABI %d)." % _SO_ABI_EXPECT)
+            _log("MaxTrace: ABI mismatch -- detector loaded but inert (+DT). Rebuild/embed current libmaxtrace.so (ABI %d)." % _SO_ABI_EXPECT)
             globals()["_CP_LIFECYCLE"] = "disabled"
             return
         try:
@@ -24513,28 +24558,34 @@ class Plugin(BasePlugin):
         except Exception as _eb13:
             _log(f"Block#13 install err: {_eb13}")
         try:
-            _b14_install()
+            if "_b14_install" in globals():
+                _b14_install()
         except Exception as _eb14:
             _log(f"Block#14 install err: {_eb14}")
         # Block#15 removed
         try:
-            _b25_install(self) if not globals().get("_SAFE_MODE") else _log("Safe-mode (+QH): Block#25 native Handler hook skipped")
+            if "_b25_install" in globals():
+                _b25_install(self) if not globals().get("_SAFE_MODE") else _log("Safe-mode (+QH): Block#25 native Handler hook skipped")
         except Exception as _eb25:
             _log(f"Block#25 install err: {_eb25}")
         try:
-            _b17_install()
+            if "_b17_install" in globals():
+                _b17_install()
         except Exception as _eb17:
             _log(f"Block#17 install err: {_eb17}")
         try:
-            _b18_install()
+            if "_b18_install" in globals():
+                _b18_install()
         except Exception as _eb18:
             _log(f"Block#18 install err: {_eb18}")
         try:
-            _b19_start()
+            if "_b19_start" in globals():
+                _b19_start()
         except Exception as _eb19:
             _log(f"Block#19 install err: {_eb19}")
         try:
-            _b26_start()
+            if "_b26_start" in globals():
+                _b26_start()
         except Exception as _eb26:
             _log(f"Block#26 install err: {_eb26}")
         # Block#30 removed
@@ -24548,11 +24599,13 @@ class Plugin(BasePlugin):
             _log(f"Block#29 install err: {_eb29}")
         try:
             globals()["_BLOCK33_ON"] = False
-            _b33_start()
+            if _NATIVE_OK and _NLIB is not None:
+                _b33_start()
         except Exception as _eb33:
             _log(f"Block#33 install err: {_eb33}")
         try:
-            _b28_start()
+            if "_BLOCK28_ON" in globals():
+                _b28_start()
         except Exception as _eb28:
             _log(f"Block#28 install err: {_eb28}")
         try:
@@ -24661,7 +24714,7 @@ class Plugin(BasePlugin):
         except Exception: pass
         globals()["_CP_LIFECYCLE"] = "unloading"
         global _OUR_UEH, _PREV_UEH
-        _log("Culprit Detector unloading")
+        _log("MaxTrace unloading")
         _b42_nc_reset()
         try: _q42_stop()
         except Exception as e: _log("Block#42 +UG stop: %s" % e)
@@ -25025,7 +25078,7 @@ class Plugin(BasePlugin):
         except Exception as _edf:
             _log(f"boot dispatch-fail read err: {_edf}")
         try:
-            cxa = _read_and_clear_cxa()
+            cxa = _read_and_clear_cxa() if "_read_and_clear_cxa" in globals() else None
             if cxa:
                 _log("===== C++ THROWS (host/plugin) IN PREVIOUS SESSION (%d) =====" % len(cxa))
                 for cr in cxa:
@@ -25206,6 +25259,10 @@ class Plugin(BasePlugin):
             _log("crash handler: уже установлен"); return
         try:
             prev = _JThread.getDefaultUncaughtExceptionHandler()
+            if prev is not None and "MaxTrace" in str(prev.getClass().getName()):
+                _PREV_UEH = prev
+                _log("crash handler: уже установлен (MaxTrace DEX UEH)")
+                return
             _PREV_UEH = prev; _OUR_UEH = _HANDLER_CLASS(prev)
             _JThread.setDefaultUncaughtExceptionHandler(_OUR_UEH)
             _log("crash handler installed (chained to default)")
@@ -25813,6 +25870,7 @@ class Plugin(BasePlugin):
                     "culprit": self._ui_pretty_plugin(culprit),
                     "conf": self._ui_conf_label(presentation.get("confidence", _g("confidence"))),
                     "reason": (self._t(reason) if reason else reason), "where": where, "ts": ts, "ts_sort": tss, "conf_raw": self._ui_conf_rank(presentation.get("confidence", _g("confidence"))), "culprit_raw": culprit, "culprit_kind_raw": ck, "culprit_known_raw": d.get("culprit_known"), "cat": presentation.get("category", self._ui_flt_cat_of(fname)), "src": fname,
+                    "details": (str(d.get("stack") or "") if d.get("stack") else ("\n".join(d.get("stack_top")) if isinstance(d.get("stack_top"), list) else "")),
                     "actor_label": presentation.get("actor_label", "Виноват: %s"), "alert_level": presentation.get("alert_level", "alarm"),
                     "event_scope": _scope, "scope_reason": _scope_reason, "label_base": _label_base}
         except Exception:
@@ -25926,27 +25984,46 @@ class Plugin(BasePlugin):
         if not _DEX.is_loaded():
             return
 
-        # 1. Intercepted Crashes from Java UncaughtExceptionHandler
+        # 1. Intercepted Crashes from Java UncaughtExceptionHandler & ExitInfo
+        # IMPORTANT: do NOT call pyClearCrashes() — Java mt_crashes.json must stay intact across restarts.
         try:
             raw_crashes = _DEX.call("pyGetCrashesJson")
             if raw_crashes:
                 crashes = json.loads(str(raw_crashes))
                 if crashes:
                     p_crash = _data_path(_CRASH_FILE_NAME)
-                    p_durable = _data_path(_CRASH_VERDICT_DURABLE_NAME)
+                    p_durable = _crash_verdict_durable_path()
+                    seen_keys = set()
+                    if p_durable and os.path.exists(p_durable):
+                        try:
+                            with open(p_durable, "r", encoding="utf-8", errors="replace") as _df:
+                                _prev_list = json.load(_df)
+                            if isinstance(_prev_list, list):
+                                for _pr in _prev_list:
+                                    if isinstance(_pr, dict):
+                                        seen_keys.add((int(_pr.get("ts") or 0), str(_pr.get("exc_cls") or ""), str(_pr.get("thread_name") or "")))
+                        except Exception:
+                            pass
+                    latest_new = None
                     for c in crashes:
                         culprit = c.get("culprit", "Unknown")
                         t_name = c.get("threadName", "unknown")
                         stack = c.get("stackTrace", "")
+                        crumbs = c.get("breadcrumbs", "")
                         exc_cls = c.get("exceptionClass", "Exception")
                         msg = c.get("message", "")
-                        ts = c.get("timestamp") or int(time.time() * 1000)
+                        ts = int(c.get("timestamp") or int(time.time() * 1000))
+                        key = (ts, str(exc_cls), str(t_name))
+                        if key in seen_keys:
+                            continue
+                        seen_keys.add(key)
 
+                        full_details = (stack + ("\n\n" + crumbs if crumbs else "")).strip()
                         rec = {
                             "had_crash": True,
                             "event_type": "app_crash",
                             "culprit": culprit,
-                            "src": "java-ueh",
+                            "src": "java-ueh" if c.get("sessionId") != "exitinfo" else "java-exitinfo",
                             "confidence": "high" if (culprit.startswith("Plugin: ") or culprit.startswith("Python: ")) else "medium",
                             "reason": f"{exc_cls}: {msg}",
                             "where": f"Thread [{t_name}]",
@@ -25954,14 +26031,14 @@ class Plugin(BasePlugin):
                             "exc_cls": exc_cls,
                             "exc_msg": msg,
                             "stack_top": [s.strip() for s in stack.split("\n") if s.strip()][:10],
-                            "stack": stack,
+                            "stack": full_details,
                             "ts": ts
                         }
-                        if p_crash:
-                            _atomic_json_write(p_crash, rec)
+                        latest_new = rec
                         if p_durable:
-                            _persist_append(p_durable, rec, 20)
-                    _DEX.call("pyClearCrashes")
+                            _persist_append(p_durable, rec, 60)
+                    if latest_new and p_crash:
+                        _atomic_json_write(p_crash, latest_new)
         except Exception as e:
             _log(f"MaxTrace: sync crashes error: {e}")
 
@@ -26172,7 +26249,7 @@ class Plugin(BasePlugin):
                 return
             lines = []
             lines.append("=" * 70)
-            lines.append(self._t(" Culprit Detector — "))
+            lines.append(self._t(" MaxTrace — "))
             lines.append(self._t("Версия: %s") % __version__)
             lines.append("=" * 70)
             lines.append("%s %s" % (c.get("emoji", ""), c.get("label", "-")))
@@ -26185,7 +26262,7 @@ class Plugin(BasePlugin):
                 lines.append(self._t("  Где: %s") % c["where"])
             lines.append("=" * 70)
             text = "\n".join(lines)
-            if self._ui_clipboard_put("Culprit Detector — ", text):
+            if self._ui_clipboard_put("MaxTrace — ", text):
                 try:
                     from ui.bulletin import BulletinHelper
                     BulletinHelper.show_success(self._t("Скопирован виновник: %s") % c.get("label", "-"))
@@ -26331,7 +26408,7 @@ class Plugin(BasePlugin):
                                 _kz_retry = True
                         except Exception:
                             pass
-                    head = ["Culprit Detector — %s" % self._t("логи момента"),
+                    head = ["MaxTrace — %s" % self._t("логи момента"),
                             "%s %s" % (c.get("emoji", ""), c.get("label", "-")),
                             self._t(c.get("actor_label", "Виноват: %s")) % c.get("culprit", "?"),
                             self._t("Когда: %s") % self._ui_when(c.get("ts", 0))]
@@ -26385,7 +26462,7 @@ class Plugin(BasePlugin):
                     if not txt_path:
                         _note("show_error", self._t("Не удалось записать файл логов")); return
                     try:
-                        self._ui_share_file(txt_path, "text/plain", "Culprit Detector logs", self._t("📜 Логи момента"))
+                        self._ui_share_file(txt_path, "text/plain", "MaxTrace logs", self._t("📜 Логи момента"))
                         _note("show_success", self._t("Строк логов: %d") % n)
                     except Exception as _se:
                         _log("card_logs: share failed: %s" % _se)
@@ -26565,7 +26642,7 @@ class Plugin(BasePlugin):
             share = Intent(Intent.ACTION_SEND)
             share.setType("application/zip")
             share.putExtra(Intent.EXTRA_STREAM, uri)
-            try: share.putExtra(Intent.EXTRA_SUBJECT, "Culprit Detector logs")
+            try: share.putExtra(Intent.EXTRA_SUBJECT, "MaxTrace logs")
             except Exception: pass
             share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
 
@@ -27111,7 +27188,11 @@ class Plugin(BasePlugin):
             pass
         try:
             cards = self._ui_collect_culprits() or []
-            for c in cards[:80]:
+            # Always keep crash cards first so they cannot be evicted by non-crash history
+            crash_cards = [c for c in cards if c.get("cat") == "crash"]
+            other_cards = [c for c in cards if c.get("cat") != "crash"]
+            selected = crash_cards + other_cards[:max(0, 100 - len(crash_cards))]
+            for c in selected:
                 culprits_out.append({
                     "label": str(c.get("label", "") or ""),
                     "culprit": str(c.get("culprit", "?") or "?"),
@@ -27119,6 +27200,8 @@ class Plugin(BasePlugin):
                     "when": str(self._ui_when(c.get("ts", 0)) or ""),
                     "conf": str(c.get("conf", "") or ""),
                     "where": str(c.get("where", "") or ""),
+                    "cat": str(c.get("cat", "other") or "other"),
+                    "details": str(c.get("details", "") or "")[:8000],
                     "event_scope": str(c.get("event_scope", "history") or "history"),
                     "alert_level": str(c.get("alert_level", "alarm") or "alarm"),
                     "ts_ms": int((c.get("ts_sort") or 0) * 1000) if (c.get("ts_sort") or 0) < 1e11 else int(c.get("ts_sort") or 0),
@@ -27209,10 +27292,96 @@ class Plugin(BasePlugin):
                 raw = _DEX.call("pyGetSummaryJson")
                 if raw:
                     d = json.loads(str(raw))
-                    return f"FPS: {d.get('fps', 0)} · Инциденты: {d.get('incidentsCount', 0)} · Фризы: {d.get('lagsCount', 0)} · Java: {d.get('javaUsedMb', 0)} МБ"
+                    if _cd_lang() == "ru":
+                        return f"FPS: {d.get('fps', 0)} · Краши: {d.get('crashesCount', 0)} · Фризы: {d.get('lagsCount', 0)} · {d.get('javaUsedMb', 0)} МБ"
+                    return f"FPS: {d.get('fps', 0)} · Crashes: {d.get('crashesCount', 0)} · Stalls: {d.get('lagsCount', 0)} · {d.get('javaUsedMb', 0)} MB"
         except Exception:
             pass
-        return self._t("Единый M3-центр диагностики: краши, фризы, CPU, аудит хуков и утечки")
+        return self._t("Панель диагностики: краши, фризы, CPU и утечки")
+
+    def _mt_confirm_clear(self, *_):
+        try:
+            from ui.alert import AlertDialogBuilder
+            from ui.bulletin import BulletinHelper
+            from client_utils import get_last_fragment
+            fr = get_last_fragment()
+            ctx = fr.getParentActivity() if fr is not None else None
+            if ctx is None:
+                self._ui_clear(_close=False)
+                BulletinHelper.show_info(self._t("Логи очищаются…"))
+                return
+            dlg = AlertDialogBuilder(ctx)
+            dlg.set_title(self._t("Очистить логи?"))
+            dlg.set_message(self._t("Все сохранённые краши, отчёты и логи будут удалены."))
+            def _yes(d, w):
+                try: d.dismiss()
+                except Exception: pass
+                self._ui_clear(_close=False)
+                try: BulletinHelper.show_info(self._t("Логи очищаются…"))
+                except Exception: pass
+            dlg.set_positive_button(self._t("Очистить"), _yes)
+            dlg.set_negative_button(self._t("Отмена"), lambda d, w: d.dismiss())
+            dlg.make_button_red(AlertDialogBuilder.BUTTON_POSITIVE)
+            dlg.show()
+        except Exception:
+            self._ui_clear(_close=False)
+
+    def _mt_reports_subpage(self):
+        if not _UI_OK: return []
+        return [
+            Header(text=self._t("Отчёты и списки")),
+            Text(text=self._t("Список инцидентов и виновников"), icon="msg_report", create_sub_fragment=self._ui_culprits_subpage, link_alias="rep_culprits"),
+            Text(text=self._t("Зависания UI (Watchdog)"), icon="msg_block", create_sub_fragment=self._ui_lags_subpage, link_alias="rep_lags"),
+            Text(text=self._t("Утечки экранов"), icon="msg_retry", create_sub_fragment=self._ui_screen_leaks_subpage, link_alias="rep_leaks"),
+            Text(text=self._t("Подписчики NotificationCenter"), icon="msg_bot", create_sub_fragment=self._ui_nc_observers_subpage, link_alias="rep_nc"),
+            Text(text=self._t("Сетевая активность плагинов"), icon="msg_share", create_sub_fragment=self._ui_network_stats_subpage, link_alias="rep_network"),
+            Text(text=self._t("Потоки плагинов"), icon="msg_bot", create_sub_fragment=self._ui_threads_subpage, link_alias="rep_threads"),
+            Text(text=self._t("Память (снимок)"), icon="msg_stats", create_sub_fragment=self._ui_memory_stats_subpage, link_alias="rep_memory"),
+        ]
+
+    def _mt_advanced_subpage(self):
+        if not _UI_OK: return []
+        rows = [Header(text=self._t("Дополнительные настройки"))]
+        if _UI_FLT_OK:
+            rows.append(_Selector(
+                key="mt_threshold_idx",
+                text=self._t("Порог фиксации фриза"),
+                default=1,
+                items=["150 ms", "250 ms", "500 ms", "750 ms"],
+                icon="msg_recent",
+                on_change=self._mt_sync_profiler_cfg,
+                link_alias="stall_threshold",
+            ))
+        rows.append(Text(text=self._t("Фильтр логов (logcat)"), icon="msg_info", create_sub_fragment=self._ui_logfilter_subpage, link_alias="log_filter"))
+        rows.append(Divider())
+        rows.append(Switch(
+            key="queue_retention_on",
+            text=self._t("Проверка очередей на удержание экранов"),
+            default=False,
+            subtext=self._t("Короткие проверки удержания закрытых экранов очередями"),
+            icon="msg_stats",
+            on_change=self._q42_on_toggle,
+            link_alias="queue_retention",
+        ))
+        rows.append(Switch(
+            key="hprof_on",
+            text=self._t("Дамп памяти (.hprof) при утечке"),
+            default=True,
+            subtext=self._t("Записывает снимок памяти (может кратко притормозить клиент)"),
+            icon="msg_download",
+            on_change=self._b42_on_hprof_toggle,
+            link_alias="hprof_dump",
+        ))
+        rows.append(Switch(
+            key="widget_on",
+            text=self._t("Плавающий виджет виновников"),
+            default=False,
+            subtext=self._t("Компактный оверлей поверх интерфейса"),
+            icon="msg_report",
+            on_change=self._wg_on_toggle,
+            link_alias="overlay_widget",
+        ))
+        return rows
 
     def _inner_create_settings(self):
         if not _UI_OK: return []
@@ -27220,39 +27389,87 @@ class Plugin(BasePlugin):
             self._ui_refresh_pending()
         except Exception:
             pass
-        rows = [Header(text=self._t("Центр диагностики MaxTrace"))]
+        return [
+            Header(text=self._t("Центр диагностики MaxTrace")),
+            Text(
+                text=self._t("Открыть панель MaxTrace"),
+                subtext=self._mt_summary_subtext(),
+                icon="msg_stats",
+                accent=True,
+                on_click=self._ui_open_m3_dashboard,
+                link_alias="dashboard",
+            ),
+            Text(
+                text=self._t("Экспорт отчёта и логов"),
+                subtext=self._t("Сохранить и отправить архив с крашами и логами"),
+                icon="msg_share",
+                on_click=self._ui_send_logs,
+                link_alias="export_logs",
+            ),
+            Divider(),
 
-        rows.append(Text(text=self._t("Открыть панель MaxTrace"), subtext=self._mt_summary_subtext(), icon="msg_stats", accent=True, on_click=self._ui_open_m3_dashboard))
-        rows.append(Divider())
+            Header(text=self._t("Мониторинг")),
+            Switch(
+                key="mt_track_lags",
+                text=self._t("Фризы и зависания"),
+                default=True,
+                subtext=self._t("Отслеживать подтормаживания интерфейса"),
+                icon="msg_block",
+                on_change=self._mt_sync_profiler_cfg,
+                link_alias="track_lags",
+            ),
+            Switch(
+                key="mt_track_cpu",
+                text=self._t("Нагрузка на процессор"),
+                default=True,
+                subtext=self._t("Искать фоновые потоки, садящие батарею"),
+                icon="msg_bot",
+                on_change=self._mt_sync_profiler_cfg,
+                link_alias="track_cpu",
+            ),
+            Switch(
+                key="mt_track_fps",
+                text=self._t("Плавность (FPS)"),
+                default=True,
+                subtext=self._t("Считать кадры и просадки без оверлея"),
+                icon="msg_stats",
+                on_change=self._mt_sync_profiler_cfg,
+                link_alias="track_fps",
+            ),
+            Switch(
+                key="mt_track_screens",
+                text=self._t("Утечки памяти"),
+                default=True,
+                subtext=self._t("Находить закрытые экраны, зависшие в памяти"),
+                icon="msg_retry",
+                on_change=self._mt_sync_profiler_cfg,
+                link_alias="track_screens",
+            ),
+            Divider(),
 
-        rows.append(Header(text=self._t("Профайлер и сохранение")))
-        rows.append(Switch(key="mt_track_lags", text=self._t("Мониторинг фризов и зависаний UI"), default=True, subtext=self._t("Watchdog главного потока, runOnUIThread и хуки PluginsWatchdog"), icon="msg_block", on_change=self._mt_sync_profiler_cfg))
-        rows.append(Switch(key="mt_track_cpu", text=self._t("Мониторинг фонового CPU и батареи"), subtext=self._t("Отслеживать фоновые потоки, нагружающие процессор (/proc/self/task)"), default=True, icon="msg_bot", on_change=self._mt_sync_profiler_cfg))
-        rows.append(Switch(key="mt_track_fps", text=self._t("Счётчик FPS и просадок кадров"), subtext=self._t("Фиксация джанка (>24 мс / >100 мс) без плавающего оверлея"), default=True, icon="msg_stats", on_change=self._mt_sync_profiler_cfg))
-        if _UI_FLT_OK:
-            rows.append(_Selector(key="mt_threshold_idx", text=self._t("Порог фиксации фриза UI"), default=1, items=["150 ms", "250 ms", "500 ms", "750 ms"], icon="msg_recent", on_change=self._mt_sync_profiler_cfg))
-        rows.append(Switch(key="mt_track_screens", text=self._t("Отслеживать утечки экранов"), subtext=self._t("WeakReference контроль уничтоженных BaseFragment"), default=True, icon="msg_retry", on_change=self._mt_sync_profiler_cfg))
-        rows.append(Divider())
-
-        rows.append(Header(text=self._t("Разделы отчётов")))
-        rows.append(Text(text=self._t("Список инцидентов и виновников"), icon="msg_report", create_sub_fragment=self._ui_culprits_subpage))
-        rows.append(Text(text=self._t("Зависания UI (Watchdog)"), icon="msg_block", create_sub_fragment=self._ui_lags_subpage))
-        rows.append(Text(text=self._t("Утечки экранов (Live)"), icon="msg_retry", create_sub_fragment=self._ui_screen_leaks_subpage))
-        rows.append(Text(text=self._t("Подписчики NotificationCenter"), icon="msg_bot", create_sub_fragment=self._ui_nc_observers_subpage))
-        rows.append(Text(text=self._t("Сетевая активность плагинов"), icon="msg_share", create_sub_fragment=self._ui_network_stats_subpage))
-        rows.append(Text(text=self._t("Потоки плагинов"), icon="msg_bot", create_sub_fragment=self._ui_threads_subpage))
-        rows.append(Text(text=self._t("Память (снимок)"), icon="msg_stats", create_sub_fragment=self._ui_memory_stats_subpage))
-        rows.append(Text(text=self._t("Фильтр логов (logcat)"), icon="msg_info", create_sub_fragment=self._ui_logfilter_subpage))
-        rows.append(Divider())
-
-        rows.append(Header(text=self._t("Дополнительно")))
-        rows.append(Switch(key="queue_retention_on", text=self._t("Диагностика удержания экранов в очереди"), default=False, subtext=self._t("Слабые снимки; адресные Java-фильтрованные proof-хуки до 180 с, без GC"), icon="msg_stats", on_change=self._q42_on_toggle))
-        rows.append(Switch(key="hprof_on", text=self._t("Дамп Java-кучи (.hprof) при утечке"), default=True, subtext=self._t("Морозит процесс на секунды, десятки МБ; сжатие gzip, лимит 80 МБ"), icon="msg_download", on_change=self._b42_on_hprof_toggle))
-        rows.append(Switch(key="widget_on", text=self._t("Виджет виновников (оверлэй)"), default=False, subtext=self._t("Плавающая пилюля поверх интерфейса"), icon="msg_report", on_change=self._wg_on_toggle))
-        rows.append(Divider())
-        rows.append(Text(f"v.{__version__}", icon="msg_info"))
-        rows.append(Text(f"{__author__}", icon="msg_channel", on_click=self._open_tg_url("https://t.me/MaxExteraPlugins")))
-        return rows
+            Header(text=self._t("Инструменты")),
+            Text(
+                text=self._t("Отчёты и списки"),
+                subtext=self._t("Инциденты, фризы, утечки, сеть, потоки"),
+                icon="msg_report",
+                create_sub_fragment=self._mt_reports_subpage,
+                link_alias="reports",
+            ),
+            Text(
+                text=self._t("Дополнительные настройки"),
+                subtext=self._t("Порог фриза, фильтр логов, дампы памяти, оверлей"),
+                icon="msg_settings",
+                create_sub_fragment=self._mt_advanced_subpage,
+                link_alias="advanced",
+            ),
+            Text(
+                text=self._t("Очистить сохранённые логи"),
+                icon="msg_delete",
+                red=True,
+                on_click=self._mt_confirm_clear,
+                link_alias="clear_logs",
+            ),
+        ]
 
 def create_plugin(): return Plugin()
 
@@ -27260,5 +27477,5 @@ _UI_VERDICT_SOURCES = Plugin._UI_VERDICT_SOURCES
 
 
 # __DEX_BEGIN__
-# PLACEHOLDER
+_DEX_PAYLOAD = ""
 # __DEX_END__

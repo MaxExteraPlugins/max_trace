@@ -12,6 +12,9 @@ import android.system.Os;
 import android.system.OsConstants;
 import android.util.Log;
 import android.view.Choreographer;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -24,6 +27,8 @@ import org.telegram.ui.LaunchActivity;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -51,8 +56,8 @@ import de.robv.android.xposed.XposedBridge;
 
 public class Main {
     public static final String TAG = "MaxTrace";
-    public static final String VERSION = "1.2.1";
-    public static final int VERSION_CODE = 18;
+    public static final String VERSION = "1.2.10";
+    public static final int VERSION_CODE = 22;
 
     // Config flags
     public static volatile boolean sTrackScreens = true;
@@ -117,6 +122,7 @@ public class Main {
     private static final Map<Integer, String> sEventNames = new ConcurrentHashMap<Integer, String>();
     public static final ConcurrentHashMap<String, ConcurrentHashMap<String, Integer>> sPluginObserverDetails = new ConcurrentHashMap<String, ConcurrentHashMap<String, Integer>>();
     public static final ConcurrentHashMap<String, Integer> sObserverCounts = new ConcurrentHashMap<String, Integer>();
+    private static final Map<Object, String> sObserverOwners = Collections.synchronizedMap(new java.util.WeakHashMap<Object, String>());
     private static final Map<String, Long> sLastNcAlertMs = new ConcurrentHashMap<String, Long>();
 
     // ConnectionsManager Network Stats
@@ -569,6 +575,7 @@ public class Main {
 
                     if (sLastHealthPollMs == 0L || nowUptime - sLastHealthPollMs >= 3000L) {
                         sLastHealthPollMs = nowUptime;
+                        ensureUncaughtExceptionHandler();
                         pollPluginControllerErrors();
                         checkFragmentLeaksForPersistence();
                     }
@@ -810,6 +817,7 @@ public class Main {
             String[] info = captureThreadStackAndOwnerByName(tName);
             String stack = info != null ? info[0] : "";
             String owner = info != null && info[1] != null && !info[1].isEmpty() ? info[1] : ("Thread: " + tName);
+            if (isNoisyCpuSample(owner, stack, pct)) continue;
             String statKey = tName + "|" + owner;
 
             synchronized (STATS_LOCK) {
@@ -841,6 +849,25 @@ public class Main {
                 ), false);
             }
         }
+    }
+
+    private static boolean isNoisyCpuSample(String owner, String stack, int pct) {
+        if (PluginAttribution.isPluginCulprit(owner)) return false;
+        if (pct >= 50) return false;
+        if (owner != null && (owner.contains("Python") || owner.contains("Xposed"))) return false;
+        if (stack == null || stack.isEmpty()) return true;
+        return stack.contains("Unsafe.park")
+                || stack.contains("LockSupport.park")
+                || stack.contains("Object.wait")
+                || stack.contains("System.arraycopy")
+                || stack.contains("Arrays.copyOf")
+                || stack.contains("ArraysKt___ArraysJvmKt.copyInto")
+                || stack.contains("Linux.close")
+                || stack.contains("Linux.poll")
+                || stack.contains("Linux.epoll_wait")
+                || stack.contains("MessageQueue.nativePollOnce")
+                || stack.contains("Handler.sendMessageAtTime")
+                || stack.contains("Camera.native_setParameters");
     }
 
     private static void evictOldestBgLocked() {
@@ -903,15 +930,26 @@ public class Main {
                     String sig = "err|" + meta.id + "|" + err.getClass().getName() + "|" + String.valueOf(err.getMessage());
                     if (sReportedPluginErrors.add(sig)) {
                         String stackStr = Log.getStackTraceString(err);
+                        String excCls = err.getClass().getName();
+                        String msg = String.valueOf(err.getMessage());
+                        CrashRecord cr = new CrashRecord(
+                                now, "plugin-load", meta.displayLabel(), excCls, msg,
+                                stackStr, "Captured from PluginsController.plugins (may have occurred before MaxTrace loaded)",
+                                MaxTraceStore.SESSION_ID
+                        );
+                        synchronized (sCrashRecords) {
+                            if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                            sCrashRecords.add(cr);
+                        }
                         addIncident(new IncidentRecord(
                                 now, "crash", "high", meta.displayLabel(),
                                 "Ошибка загрузки/работы плагина: " + err.getClass().getSimpleName(),
-                                String.valueOf(err.getMessage()),
+                                msg,
                                 "Плагин выбросил необработанное исключение при загрузке или работе в PythonPluginsEngine.",
                                 meta.id + ".py",
                                 stackStr,
                                 MaxTraceStore.SESSION_ID
-                        ), false);
+                        ), true);
                     }
                 }
                 if (meta.notResponding) {
@@ -924,6 +962,38 @@ public class Main {
                                 "Проверьте блокирующие вызовы или бесконечный цикл в плагине.",
                                 "PluginsWatchdog",
                                 "",
+                                MaxTraceStore.SESSION_ID
+                        ), true);
+                    }
+                }
+            }
+
+            // Also inspect PythonPluginsEngine.pluginInstances["error_message"] (catches pre-MaxTrace load errors)
+            Map<String, String> engErrs = PluginAttribution.readEnginePluginErrorMessages();
+            if (engErrs != null && !engErrs.isEmpty()) {
+                for (Map.Entry<String, String> e : engErrs.entrySet()) {
+                    String pid = e.getKey();
+                    String msg = e.getValue();
+                    if (pid == null || msg == null || msg.isEmpty() || TAG.equals(pid)) continue;
+                    String sig = "engerr|" + pid + "|" + msg;
+                    if (sReportedPluginErrors.add(sig)) {
+                        String culprit = PluginAttribution.prettyPlugin(pid);
+                        CrashRecord cr = new CrashRecord(
+                                now, "plugin-load", culprit, "PythonError", msg,
+                                msg, "Captured from PythonPluginsEngine.pluginInstances.error_message",
+                                MaxTraceStore.SESSION_ID
+                        );
+                        synchronized (sCrashRecords) {
+                            if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                            sCrashRecords.add(cr);
+                        }
+                        addIncident(new IncidentRecord(
+                                now, "crash", "high", culprit,
+                                "Ошибка инициализации плагина",
+                                msg,
+                                "Ошибка зафиксирована движком плагинов (возможно, ещё до загрузки MaxTrace).",
+                                pid + ".py",
+                                msg,
                                 MaxTraceStore.SESSION_ID
                         ), true);
                     }
@@ -997,6 +1067,639 @@ public class Main {
     // ------------------------------------------------------------------
     // Hooks Installation
     // ------------------------------------------------------------------
+
+    private static void hookBulletinFactory() {
+        try {
+            Class<?> bfClass = Class.forName("org.telegram.ui.Components.BulletinFactory");
+            for (Method m : bfClass.getDeclaredMethods()) {
+                final String mName = m.getName();
+                final boolean isErr = "createErrorBulletin".equals(mName) || "createErrorBulletinSubtitle".equals(mName);
+                final boolean isSimple = "createSimpleBulletin".equals(mName);
+                if (!isErr && !isSimple) continue;
+                XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    public void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length == 0) return;
+                            String text = null;
+                            String sub = null;
+                            for (int i = 0; i < param.args.length; i++) {
+                                Object a = param.args[i];
+                                if (a instanceof CharSequence) {
+                                    String s = a.toString().trim();
+                                    if (!s.isEmpty()) {
+                                        if (text == null) text = s;
+                                        else if (sub == null) { sub = s; break; }
+                                    }
+                                }
+                            }
+                            if (text == null || text.length() < 4) return;
+                            if (!isErr && !looksLikeErrorText(text)) return;
+                            String full = (sub != null && !sub.isEmpty() && !sub.equalsIgnoreCase("Открыть") && !sub.equalsIgnoreCase("Open"))
+                                    ? (text + " — " + sub) : text;
+                            String low = full.toLowerCase(Locale.US);
+                            if (low.contains("maxtrace")) return;
+
+                            Thread cur = Thread.currentThread();
+                            StackTraceElement[] st = cur.getStackTrace();
+                            String culprit = PluginAttribution.detectCulprit(cur, st);
+                            if (culprit == null || culprit.isEmpty()) culprit = "Unknown / Bulletin";
+                            // Only record error bulletins that come from a plugin/python/xposed or look like init/runtime crash
+                        boolean fromPlugin = PluginAttribution.isPluginCulprit(culprit)
+                                    || culprit.contains("Python") || culprit.contains("Xposed");
+                            boolean strongErr = isStrongInitOrAttrError(low);
+                            if (!fromPlugin && !strongErr) return;
+
+                            recordBulletinError(culprit, full, text, "BulletinFactory." + mName, strongErr, st);
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                if (u != null) sHooks.add(u);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "hookBulletinFactory err: " + t.getMessage());
+        }
+    }
+
+    private static void hookBulletinShow() {
+        try {
+            Class<?> bClass = Class.forName("org.telegram.ui.Components.Bulletin");
+            for (Method m : bClass.getDeclaredMethods()) {
+                if (!"show".equals(m.getName())) continue;
+                XC_MethodHook.Unhook u = XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override
+                    public void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            inspectBulletinInstance(param.thisObject, "Bulletin.show");
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                if (u != null) sHooks.add(u);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "hookBulletinShow err: " + t.getMessage());
+        }
+    }
+
+    private static void scheduleVisibleBulletinChecks() {
+        ensureMainLooper();
+        final long[] delays = new long[]{250L, 1200L, 3000L};
+        for (final long d : delays) {
+            sMainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (!sInitialized) return;
+                    try {
+                        Class<?> bClass = Class.forName("org.telegram.ui.Components.Bulletin");
+                        Object vis = bClass.getMethod("getVisibleBulletin").invoke(null);
+                        if (vis != null) {
+                            inspectBulletinInstance(vis, "Bulletin.visible@" + d + "ms");
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }, d);
+        }
+    }
+
+    private static void inspectBulletinInstance(Object bulletin, String where) {
+        if (bulletin == null) return;
+        try {
+            Object layoutObj = null;
+            try {
+                layoutObj = bulletin.getClass().getMethod("getLayout").invoke(bulletin);
+            } catch (Throwable ignored) {
+                try {
+                    Field fl = bulletin.getClass().getDeclaredField("layout");
+                    fl.setAccessible(true);
+                    layoutObj = fl.get(bulletin);
+                } catch (Throwable ignored2) {}
+            }
+            if (!(layoutObj instanceof View)) return;
+            ArrayList<String> texts = new ArrayList<String>();
+            collectViewTexts((View) layoutObj, texts, 0);
+            if (texts.isEmpty()) return;
+
+            StringBuilder combined = new StringBuilder();
+            for (String s : texts) {
+                if ("Открыть".equalsIgnoreCase(s) || "Open".equalsIgnoreCase(s)
+                        || "Закрыть".equalsIgnoreCase(s) || "Close".equalsIgnoreCase(s)
+                        || "OK".equalsIgnoreCase(s)) continue;
+                if (combined.length() > 0) combined.append(" — ");
+                combined.append(s);
+            }
+            String full = combined.toString().trim();
+            if (full.length() < 5 || !looksLikeErrorText(full)) return;
+            String low = full.toLowerCase(Locale.US);
+            if (low.contains("maxtrace")) return;
+
+            boolean strongErr = isStrongInitOrAttrError(low);
+            Thread cur = Thread.currentThread();
+            StackTraceElement[] st = cur.getStackTrace();
+            String culprit = PluginAttribution.detectCulprit(cur, st);
+            if (culprit == null || culprit.isEmpty()) culprit = "Unknown (Bulletin)";
+            if (!strongErr && !PluginAttribution.isPluginCulprit(culprit)
+                    && !culprit.contains("Python") && !culprit.contains("Xposed")) {
+                return;
+            }
+            recordBulletinError(culprit, full, full, where, strongErr, st);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void collectViewTexts(View v, ArrayList<String> out, int depth) {
+        if (v == null || depth > 8 || out.size() >= 8) return;
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null) {
+                String s = cs.toString().trim();
+                if (!s.isEmpty()) out.add(s);
+            }
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            int n = Math.min(vg.getChildCount(), 20);
+            for (int i = 0; i < n; i++) {
+                collectViewTexts(vg.getChildAt(i), out, depth + 1);
+            }
+        }
+    }
+
+    private static boolean isStrongInitOrAttrError(String low) {
+        return low.contains("ошибка инициализации")
+                || low.contains("attributeerror")
+                || low.contains("no attribute")
+                || low.contains("has no attribute")
+                || low.contains("traceback")
+                || low.contains("pyexception")
+                || low.contains("failed to load plugin")
+                || low.contains("error during on_plugin_load")
+                || low.contains("syntaxerror")
+                || low.contains("importerror")
+                || low.contains("modulenotfounderror")
+                || low.contains("nameerror");
+    }
+
+    private static void recordBulletinError(final String rawCulprit, final String full, final String keyText,
+                                            final String where, final boolean strongErr, StackTraceElement[] st) {
+        final String dedupKey = "bul|" + (keyText.length() > 120 ? keyText.substring(0, 120) : keyText);
+        if (!sReportedPluginErrors.add(dedupKey)) return;
+
+        final StringBuilder sb = new StringBuilder();
+        if (st != null) {
+            int lim = Math.min(18, st.length);
+            for (int i = 0; i < lim; i++) {
+                String cls = st[i].getClassName();
+                if (cls != null && cls.startsWith("com.exteraplugins.MaxTrace")) continue;
+                if (sb.length() > 0) sb.append('\n');
+                sb.append("at ").append(st[i].toString());
+            }
+        }
+
+        // If culprit is unknown, try locating the plugin file containing the missing symbol/attribute on a background thread
+        if (!PluginAttribution.isPluginCulprit(rawCulprit)) {
+            final String sym = extractMissingSymbol(full);
+            if (sym != null) {
+                final long tsNow = System.currentTimeMillis();
+                Thread resolver = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        String found = findPluginContainingSymbol(sym);
+                        String finalCulprit = (found != null && !found.isEmpty())
+                                ? PluginAttribution.prettyPlugin(found)
+                                : rawCulprit;
+                        String details = sb.toString();
+                        if (found != null && !found.isEmpty()) {
+                            details = "Matched symbol '" + sym + "' in " + found + ".py\n\n" + details;
+                        }
+                        commitCapturedInitError(tsNow, finalCulprit, full, where, details, strongErr, "bulletin");
+                    }
+                }, "MaxTrace-SymFind");
+                resolver.setDaemon(true);
+                resolver.start();
+                return;
+            }
+        }
+        commitCapturedInitError(System.currentTimeMillis(), rawCulprit, full, where, sb.toString(), strongErr, "bulletin");
+    }
+
+    private static void commitCapturedInitError(long ts, String culprit, String full, String where,
+                                                String details, boolean strongErr, String threadTag) {
+        String msg = full.length() > 400 ? full.substring(0, 400) : full;
+        if (strongErr) {
+            synchronized (sCrashRecords) {
+                for (CrashRecord ex : sCrashRecords) {
+                    if (msg.equals(ex.message) && Math.abs(ts - ex.timestamp) < 60000L) {
+                        return;
+                    }
+                }
+                if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                sCrashRecords.add(new CrashRecord(ts, threadTag, culprit, "InitError:" + threadTag, msg, details, where, MaxTraceStore.SESSION_ID));
+            }
+        }
+        addIncident(new IncidentRecord(
+                ts,
+                strongErr ? "crash" : "err",
+                strongErr ? "high" : "warn",
+                culprit,
+                strongErr ? "Ошибка инициализации плагина" : "Ошибка в уведомлении (Bulletin)",
+                msg,
+                "Ошибка перехвачена даже если плагин загрузился раньше MaxTrace или скрыл исключение.",
+                where,
+                details,
+                MaxTraceStore.SESSION_ID
+        ), strongErr);
+        if (strongErr) {
+            persistAllSync();
+        }
+    }
+
+    private static String extractMissingSymbol(String msg) {
+        if (msg == null || msg.isEmpty()) return null;
+        String[] patterns = new String[]{
+            "has no attribute '",
+            "has no attribute \"",
+            "No module named '",
+            "No module named \"",
+            "cannot import name '",
+            "cannot import name \"",
+            "name '",
+            "No field "
+        };
+        for (String p : patterns) {
+            int i = msg.indexOf(p);
+            if (i < 0) continue;
+            String tail = msg.substring(i + p.length());
+            StringBuilder sym = new StringBuilder();
+            for (int k = 0; k < tail.length(); k++) {
+                char c = tail.charAt(k);
+                if (Character.isLetterOrDigit(c) || c == '_' || c == '.') sym.append(c);
+                else break;
+            }
+            String s = sym.toString();
+            if (s.length() >= 4) return s;
+        }
+        return null;
+    }
+
+    private static String findPluginContainingSymbol(String symbol) {
+        if (symbol == null || symbol.length() < 4) return null;
+        try {
+            Context ctx = sAppContext != null ? sAppContext : ApplicationLoader.applicationContext;
+            if (ctx == null) return null;
+            File pluginsDir = new File(ctx.getFilesDir(), "plugins");
+            if (!pluginsDir.exists() || !pluginsDir.isDirectory()) return null;
+            File[] files = pluginsDir.listFiles();
+            if (files == null) return null;
+            String firstMatch = null;
+            int matches = 0;
+            byte[] buf = new byte[65536];
+            for (File f : files) {
+                if (f == null || !f.isFile()) continue;
+                String name = f.getName();
+                if (!name.endsWith(".py")) continue;
+                String pid = name.substring(0, name.length() - 3);
+                if (TAG.equals(pid) || "MaxTrace".equalsIgnoreCase(pid)) continue;
+                if (f.length() > 1572864L) continue;
+                java.io.FileInputStream fis = null;
+                try {
+                    fis = new java.io.FileInputStream(f);
+                    String carry = "";
+                    int n;
+                    boolean hit = false;
+                    while ((n = fis.read(buf)) > 0) {
+                        String chunk = carry + new String(buf, 0, n, "UTF-8");
+                        if (chunk.contains(symbol)) {
+                            hit = true;
+                            break;
+                        }
+                        int keep = Math.min(chunk.length(), symbol.length() + 4);
+                        carry = chunk.substring(chunk.length() - keep);
+                    }
+                    if (hit) {
+                        matches++;
+                        if (firstMatch == null) firstMatch = pid;
+                        if (matches >= 3) break;
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (fis != null) {
+                        try { fis.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+            if (matches == 1) return firstMatch;
+            if (matches > 1) return firstMatch + " (+" + (matches - 1) + ")";
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void scanCurrentPidLogcat() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                java.lang.Process proc = null;
+                BufferedReader br = null;
+                try {
+                    int myPid = Process.myPid();
+                    proc = Runtime.getRuntime().exec(new String[]{
+                        "logcat", "-d", "-v", "time", "--pid=" + myPid, "-t", "1500"
+                    });
+                    br = new BufferedReader(new java.io.InputStreamReader(proc.getInputStream(), "UTF-8"), 16384);
+                    ArrayList<String> lines = new ArrayList<String>(512);
+                    String ln;
+                    int totalBytes = 0;
+                    while ((ln = br.readLine()) != null) {
+                        lines.add(ln);
+                        totalBytes += ln.length();
+                        if (lines.size() >= 1800 || totalBytes >= 262144) break;
+                    }
+                    if (lines.isEmpty()) return;
+
+                    long now = System.currentTimeMillis();
+                    boolean changed = false;
+                    for (int i = 0; i < lines.size(); i++) {
+                        String cur = lines.get(i);
+                        String low = cur.toLowerCase(Locale.US);
+                        if (low.contains("maxtrace") || low.contains("culprit")) continue;
+
+                        boolean hit = low.contains("failed to load plugin")
+                                || low.contains("error during on_plugin_load")
+                                || low.contains("ошибка инициализации")
+                                || low.contains("attributeerror:")
+                                || low.contains("has no attribute '")
+                                || low.contains("modulenotfounderror:")
+                                || low.contains("importerror:")
+                                || low.contains("syntaxerror:")
+                                || low.contains("traceback (most recent call last)");
+                        if (!hit) continue;
+
+                        // Prefer the actual error line if we matched traceback header
+                        String keyLine = cur;
+                        if (low.contains("traceback (most recent call last)")) {
+                            for (int j = i + 1; j < Math.min(lines.size(), i + 18); j++) {
+                                String nl = lines.get(j).toLowerCase(Locale.US);
+                                if (nl.contains("error:") || nl.contains("exception:") || nl.contains("has no attribute")) {
+                                    keyLine = lines.get(j);
+                                    break;
+                                }
+                            }
+                        }
+
+                        String[] arr = lines.toArray(new String[0]);
+                        String pid = extractPluginIdFromLogLine(keyLine, arr, i);
+                        String sym = null;
+                        if (pid == null || pid.isEmpty()) {
+                            sym = extractMissingSymbol(keyLine);
+                            if (sym != null) pid = findPluginContainingSymbol(sym);
+                        }
+                        String culprit = (pid != null && !pid.isEmpty())
+                                ? PluginAttribution.prettyPlugin(pid)
+                                : "Unknown (logcat)";
+
+                        String cleanMsg = keyLine.trim();
+                        if (cleanMsg.length() > 360) cleanMsg = cleanMsg.substring(0, 360);
+                        String sig = "lc|" + culprit + "|" + (cleanMsg.length() > 120 ? cleanMsg.substring(0, 120) : cleanMsg);
+                        if (!sReportedPluginErrors.add(sig)) continue;
+
+                        boolean dup = false;
+                        synchronized (sCrashRecords) {
+                            for (CrashRecord ex : sCrashRecords) {
+                                if (ex.message != null && (ex.message.equals(cleanMsg)
+                                        || (sym != null && ex.message.contains(sym)))
+                                        && Math.abs(now - ex.timestamp) < 600000L) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (dup) continue;
+
+                        StringBuilder ctx = new StringBuilder();
+                        int start = Math.max(0, i - 1);
+                        int end = Math.min(lines.size(), i + 14);
+                        for (int j = start; j < end; j++) {
+                            if (ctx.length() > 0) ctx.append('\n');
+                            String cl = lines.get(j);
+                            ctx.append(cl.length() > 220 ? cl.substring(0, 220) : cl);
+                        }
+                        if (sym != null && pid != null) {
+                            ctx.insert(0, "Matched symbol '" + sym + "' in " + pid + "\n\n");
+                        }
+
+                        CrashRecord cr = new CrashRecord(
+                                now, "logcat-init", culprit, "InitError:logcat",
+                                cleanMsg, ctx.toString(), "Scanned from own-PID logcat (pre-MaxTrace safe)",
+                                MaxTraceStore.SESSION_ID
+                        );
+                        synchronized (sCrashRecords) {
+                            if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                            sCrashRecords.add(cr);
+                        }
+                        addIncidentLockedSafe(new IncidentRecord(
+                                now, "crash", "high", culprit,
+                                "Ошибка плагина при старте (logcat)",
+                                cleanMsg,
+                                "Ошибка найдена в собственном logcat процесса (в т.ч. если произошла до загрузки MaxTrace).",
+                                "logcat --pid=" + myPid,
+                                ctx.toString(),
+                                MaxTraceStore.SESSION_ID
+                        ));
+                        changed = true;
+                    }
+                    if (changed) {
+                        persistAllSync();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "scanCurrentPidLogcat err: " + t.getMessage());
+                } finally {
+                    if (br != null) {
+                        try { br.close(); } catch (Throwable ignored) {}
+                    }
+                    if (proc != null) {
+                        try { proc.destroy(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "MaxTrace-LogcatScan");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static boolean looksLikeErrorText(String text) {
+        String low = text.toLowerCase(Locale.US);
+        return low.contains("ошибка")
+                || low.contains("error")
+                || low.contains("failed")
+                || low.contains("сбой")
+                || low.contains("exception")
+                || low.contains("traceback")
+                || low.contains("attributeerror")
+                || low.contains("no attribute")
+                || low.contains("modulenotfound")
+                || low.contains("importerror")
+                || low.contains("syntaxerror")
+                || low.contains("nameerror");
+    }
+
+    private static void scanCurrentSessionFileLog() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                RandomAccessFile raf = null;
+                try {
+                    File logsDir = AndroidUtilities.getLogsDir();
+                    if (logsDir == null || !logsDir.exists() || !logsDir.isDirectory()) return;
+                    File[] files = logsDir.listFiles();
+                    if (files == null || files.length == 0) return;
+
+                    File newest = null;
+                    long newestMod = 0L;
+                    for (File f : files) {
+                        if (f == null || !f.isFile()) continue;
+                        String name = f.getName();
+                        if (!name.endsWith(".txt") || name.contains("net")) continue;
+                        long mod = f.lastModified();
+                        if (mod > newestMod) {
+                            newestMod = mod;
+                            newest = f;
+                        }
+                    }
+                    if (newest == null) return;
+                    long now = System.currentTimeMillis();
+                    // Only inspect recent logs (modified within last 10 minutes)
+                    if (now - newestMod > 600000L) return;
+
+                    long len = newest.length();
+                    if (len <= 0L) return;
+                    long readLen = Math.min(len, 98304L);
+                    raf = new RandomAccessFile(newest, "r");
+                    raf.seek(len - readLen);
+                    byte[] buf = new byte[(int) readLen];
+                    raf.readFully(buf);
+                    String chunk = new String(buf, "UTF-8");
+                    String[] lines = chunk.split("\n");
+
+                    boolean changed = false;
+                    for (int i = 0; i < lines.length; i++) {
+                        String ln = lines[i].trim();
+                        if (ln.isEmpty()) continue;
+                        String low = ln.toLowerCase(Locale.US);
+                        if (low.contains("maxtrace") || low.contains("culprit")) continue;
+
+                        boolean hit = low.contains("failed to load plugin")
+                                || low.contains("error during on_plugin_load")
+                                || low.contains("error executing")
+                                || low.contains("ошибка инициализации")
+                                || low.contains("attributeerror:")
+                                || low.contains("modulenotfounderror:")
+                                || low.contains("importerror:")
+                                || low.contains("syntaxerror:")
+                                || low.contains("has no attribute '");
+                        if (!hit) continue;
+
+                        String pid = extractPluginIdFromLogLine(ln, lines, i);
+                        String culprit = (pid != null && !pid.isEmpty())
+                                ? PluginAttribution.prettyPlugin(pid)
+                                : "Unknown (FileLog)";
+                        String cleanMsg = ln.length() > 360 ? ln.substring(0, 360) : ln;
+                        String sig = "flog|" + culprit + "|" + cleanMsg;
+                        if (!sReportedPluginErrors.add(sig)) continue;
+                        boolean alreadySaved = false;
+                        synchronized (sCrashRecords) {
+                            for (CrashRecord ex : sCrashRecords) {
+                                if (cleanMsg.equals(ex.message) && Math.abs(now - ex.timestamp) < 600000L) {
+                                    alreadySaved = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (alreadySaved) continue;
+
+                        StringBuilder ctx = new StringBuilder();
+                        int start = Math.max(0, i - 1);
+                        int end = Math.min(lines.length, i + 10);
+                        for (int j = start; j < end; j++) {
+                            if (ctx.length() > 0) ctx.append('\n');
+                            String cl = lines[j];
+                            ctx.append(cl.length() > 220 ? cl.substring(0, 220) : cl);
+                        }
+
+                        CrashRecord cr = new CrashRecord(
+                                now, "filelog-init", culprit, "InitError:FileLog",
+                                cleanMsg, ctx.toString(), "Scanned from " + newest.getName() + " (pre-MaxTrace safe)",
+                                MaxTraceStore.SESSION_ID
+                        );
+                        synchronized (sCrashRecords) {
+                            if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                            sCrashRecords.add(cr);
+                        }
+                        addIncidentLockedSafe(new IncidentRecord(
+                                now, "crash", "high", culprit,
+                                "Ошибка плагина при старте (FileLog)",
+                                cleanMsg,
+                                "Ошибка зафиксирована в журнале клиента (в т.ч. если произошла до загрузки MaxTrace).",
+                                newest.getName(),
+                                ctx.toString(),
+                                MaxTraceStore.SESSION_ID
+                        ));
+                        changed = true;
+                    }
+                    if (changed) {
+                        persistAllSync();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "scanCurrentSessionFileLog err: " + t.getMessage());
+                } finally {
+                    if (raf != null) {
+                        try { raf.close(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "MaxTrace-FileLogScan");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String extractPluginIdFromLogLine(String ln, String[] lines, int idx) {
+        // Patterns: "Failed to load plugin foo.plugin", "Error during on_plugin_load for foo", "on_change callback for foo/bar"
+        String[] markers = new String[]{
+            "Failed to load plugin ",
+            "on_plugin_load for ",
+            "on_plugin_unload for ",
+            "refresh import caches for ",
+            "unload plugin ",
+            "load plugin ",
+            "callback for "
+        };
+        for (String mk : markers) {
+            int p = ln.indexOf(mk);
+            if (p >= 0) {
+                String tail = ln.substring(p + mk.length()).trim();
+                StringBuilder id = new StringBuilder();
+                for (int i = 0; i < tail.length(); i++) {
+                    char c = tail.charAt(i);
+                    if (Character.isLetterOrDigit(c) || c == '_' || c == '-') id.append(c);
+                    else break;
+                }
+                if (id.length() >= 2) return id.toString();
+            }
+        }
+        // Fallback: check nearby traceback lines for "<plugin_id>.py"
+        int end = Math.min(lines.length, idx + 12);
+        for (int j = idx; j < end; j++) {
+            String l = lines[j];
+            int py = l.indexOf(".py");
+            if (py > 0) {
+                int s = py - 1;
+                while (s >= 0 && (Character.isLetterOrDigit(l.charAt(s)) || l.charAt(s) == '_' || l.charAt(s) == '-')) {
+                    s--;
+                }
+                String cand = l.substring(s + 1, py);
+                if (!cand.isEmpty() && !"python".equals(cand) && !"base_plugin".equals(cand) && !"MaxTrace".equals(cand)) {
+                    return cand;
+                }
+            }
+        }
+        return null;
+    }
 
     private static void hookBaseFragment() {
         try {
@@ -1149,9 +1852,20 @@ public class Main {
                         @Override
                         public void afterHookedMethod(MethodHookParam param) {
                             try {
+                                Object obs = (param.args != null && param.args.length > 0) ? param.args[0] : null;
                                 Thread cur = Thread.currentThread();
-                                String culprit = PluginAttribution.detectCulprit(cur, cur.getStackTrace());
+                                String activePid = PluginAttribution.getExecutingPluginId(cur);
+                                String culprit = activePid != null ? PluginAttribution.prettyPlugin(activePid) : PluginAttribution.sThreadOwners.get(cur.getId());
+                                if (culprit == null) {
+                                    if (obs == null || !PluginAttribution.isLikelyPluginClass(obs.getClass().getName())) {
+                                        return;
+                                    }
+                                    culprit = PluginAttribution.detectCulprit(cur, cur.getStackTrace());
+                                }
                                 if (PluginAttribution.isPluginCulprit(culprit)) {
+                                    if (obs != null) {
+                                        sObserverOwners.put(obs, culprit);
+                                    }
                                     int eventId = (Integer) param.args[1];
                                     String eventName = sEventNames.get(eventId);
                                     if (eventName == null) eventName = "Event#" + eventId;
@@ -1187,9 +1901,14 @@ public class Main {
                         @Override
                         public void afterHookedMethod(MethodHookParam param) {
                             try {
-                                Thread cur = Thread.currentThread();
-                                String culprit = PluginAttribution.detectCulprit(cur, cur.getStackTrace());
-                                if (PluginAttribution.isPluginCulprit(culprit)) {
+                                Object obs = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                                String culprit = obs != null ? sObserverOwners.get(obs) : null;
+                                if (culprit == null) {
+                                    Thread cur = Thread.currentThread();
+                                    String activePid = PluginAttribution.getExecutingPluginId(cur);
+                                    culprit = activePid != null ? PluginAttribution.prettyPlugin(activePid) : PluginAttribution.sThreadOwners.get(cur.getId());
+                                }
+                                if (culprit != null && PluginAttribution.isPluginCulprit(culprit)) {
                                     int eventId = (Integer) param.args[1];
                                     String eventName = sEventNames.get(eventId);
                                     if (eventName == null) eventName = "Event#" + eventId;
@@ -1360,6 +2079,10 @@ public class Main {
                         long nativeMb = Debug.getNativeHeapAllocatedSize() / 1048576L;
                         StringBuilder crumbs = new StringBuilder();
                         crumbs.append(String.format(Locale.US, "Memory: Java=%d/%d MB, Native=%d MB, FPS=%d\n", usedMb, maxMb, nativeMb, sCurrentFps));
+                        String hookSuspects = PluginAttribution.formatHookSuspectsForThrowable(throwable);
+                        if (!hookSuspects.isEmpty()) {
+                            crumbs.append("Hooked frames:\n").append(hookSuspects).append('\n');
+                        }
                         synchronized (sLagRecords) {
                             int start = Math.max(0, sLagRecords.size() - 5);
                             for (int i = start; i < sLagRecords.size(); i++) {
@@ -1383,10 +2106,7 @@ public class Main {
                                 stackStr + "\n\n" + crumbs.toString(),
                                 MaxTraceStore.SESSION_ID
                         );
-                        synchronized (sIncidents) {
-                            if (sIncidents.size() >= MAX_INCIDENTS) sIncidents.remove(0);
-                            sIncidents.add(inc);
-                        }
+                        addIncidentLockedSafe(inc);
 
                         // SYNCHRONOUS fsync save BEFORE OS terminates process!
                         persistAllSync();
@@ -1402,6 +2122,215 @@ public class Main {
             Thread.setDefaultUncaughtExceptionHandler(sOurUEH);
         } catch (Throwable t) {
             Log.e(TAG, "installUncaughtExceptionHandler err", t);
+        }
+    }
+
+    private static void ensureUncaughtExceptionHandler() {
+        try {
+            Thread.UncaughtExceptionHandler cur = Thread.getDefaultUncaughtExceptionHandler();
+            if (cur == sOurUEH && sOurUEH != null) return;
+            if (cur != null && cur.getClass().getName().contains("MaxTrace")) return;
+            if (sOurUEH != null) {
+                sPreviousUEH = cur;
+                Thread.setDefaultUncaughtExceptionHandler(sOurUEH);
+                Log.w(TAG, "UEH was replaced by " + (cur != null ? cur.getClass().getName() : "null") + " — re-chained MaxTrace UEH");
+            } else {
+                installUncaughtExceptionHandler();
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void collectHistoricalExitCrashes(final Context ctx) {
+        if (ctx == null || android.os.Build.VERSION.SDK_INT < 30) return;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Object am = ctx.getSystemService(Context.ACTIVITY_SERVICE);
+                    if (am == null) return;
+                    Method m = am.getClass().getMethod("getHistoricalProcessExitReasons", String.class, int.class, int.class);
+                    Object listObj = m.invoke(am, ctx.getPackageName(), 0, 20);
+                    if (!(listObj instanceof List)) return;
+                    List<?> exits = (List<?>) listObj;
+                    if (exits.isEmpty()) return;
+
+                    JSONArray seenArr = MaxTraceStore.readJsonArray(MaxTraceStore.FILE_EXIT_SEEN);
+                    HashSet<Long> seenTs = new HashSet<Long>();
+                    for (int i = 0; i < seenArr.length(); i++) {
+                        seenTs.add(seenArr.optLong(i, -1L));
+                    }
+
+                    boolean changed = false;
+                    boolean seenChanged = false;
+                    for (int i = exits.size() - 1; i >= 0; i--) {
+                        Object info = exits.get(i);
+                        if (info == null) continue;
+                        Class<?> ic = info.getClass();
+                        int reason = ((Number) ic.getMethod("getReason").invoke(info)).intValue();
+                        long ts = ((Number) ic.getMethod("getTimestamp").invoke(info)).longValue();
+                        if (ts <= 0L || seenTs.contains(ts)) continue;
+                        int status = ((Number) ic.getMethod("getStatus").invoke(info)).intValue();
+                        long rssKb = ((Number) ic.getMethod("getRss").invoke(info)).longValue();
+                        long pssKb = ((Number) ic.getMethod("getPss").invoke(info)).longValue();
+                        int importance = ((Number) ic.getMethod("getImportance").invoke(info)).intValue();
+                        Object descObj = ic.getMethod("getDescription").invoke(info);
+                        String desc = descObj != null ? String.valueOf(descObj) : "";
+                        int pid = ((Number) ic.getMethod("getPid").invoke(info)).intValue();
+
+                        if (reason != 3 && reason != 4 && reason != 5 && reason != 6 && reason != 9) {
+                            seenTs.add(ts);
+                            seenArr.put(ts);
+                            seenChanged = true;
+                            continue;
+                        }
+
+                        // Skip if UEH already recorded a crash within +/- 15s
+                        boolean hasMatchingCrash = false;
+                        if (reason == 4) {
+                            synchronized (sCrashRecords) {
+                                for (CrashRecord cr : sCrashRecords) {
+                                    if (Math.abs(cr.timestamp - ts) <= 15000L) {
+                                        hasMatchingCrash = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        String traceSnippet = readExitTraceSummary(info);
+                        String meta = "pid=" + pid + ", status=" + status + ", rss=" + (rssKb / 1024L) + "MB, pss=" + (pssKb / 1024L)
+                                + "MB, importance=" + importance + (desc.isEmpty() ? "" : (", desc=" + desc));
+                        String details = traceSnippet.isEmpty() ? meta : (meta + "\n\n" + traceSnippet);
+
+                        if (reason == 4 && !hasMatchingCrash) {
+                            String culprit = "Unknown / Host (Java Exit)";
+                            CrashRecord cr = new CrashRecord(ts, "unknown", culprit, "ProcessExit:CRASH",
+                                    desc.isEmpty() ? ("status=" + status) : desc, details, meta, "exitinfo");
+                            synchronized (sCrashRecords) {
+                                if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                                sCrashRecords.add(cr);
+                            }
+                            addIncidentLockedSafe(new IncidentRecord(
+                                    ts, "crash", "critical", culprit,
+                                    "Краш клиента (ExitInfo)",
+                                    desc.isEmpty() ? "Процесс завершился с Java-крашем (UEH не успел сохранить стек)." : desc,
+                                    "Обычно это означает, что краш произошёл до загрузки плагина или сторонний обработчик перехватил UEH.",
+                                    "ApplicationExitInfo.REASON_CRASH", details, "exitinfo"));
+                            changed = true;
+                        } else if (reason == 5) {
+                            String culprit = "Unknown / Native (" + signalName(status) + ")";
+                            CrashRecord cr = new CrashRecord(ts, "native", culprit, "ProcessExit:CRASH_NATIVE",
+                                    signalName(status) + (desc.isEmpty() ? "" : (" — " + desc)), details, meta, "exitinfo");
+                            synchronized (sCrashRecords) {
+                                if (sCrashRecords.size() >= MAX_CRASH_RECORDS) sCrashRecords.remove(0);
+                                sCrashRecords.add(cr);
+                            }
+                            addIncidentLockedSafe(new IncidentRecord(
+                                    ts, "crash", "critical", culprit,
+                                    "Нативный краш (" + signalName(status) + ")",
+                                    "Нативный сбой процесса (C/C++/ART/Skia/libtgvoip). " + (desc.isEmpty() ? "" : desc),
+                                    "Проверьте трассировку ниже на наличие сторонних .so библиотек или сбоев рендера/аудио.",
+                                    "ApplicationExitInfo.REASON_CRASH_NATIVE", details, "exitinfo"));
+                            changed = true;
+                        } else if (reason == 6) {
+                            addIncidentLockedSafe(new IncidentRecord(
+                                    ts, "lag", "critical", "Unknown / ANR",
+                                    "ANR (процесс убит системой)",
+                                    desc.isEmpty() ? "Система завершила клиент из-за долгого зависания главного потока." : desc,
+                                    "Изучите сопутствующие фризы UI перед этим моментом.",
+                                    "ApplicationExitInfo.REASON_ANR", details, "exitinfo"));
+                            changed = true;
+                        } else if (reason == 3 || reason == 9) {
+                            String title = reason == 3 ? "Убит из-за нехватки памяти (LOW_MEMORY)" : "Убит за избыточное потребление ресурсов";
+                            addIncidentLockedSafe(new IncidentRecord(
+                                    ts, "leak", "high", "System / Memory",
+                                    title,
+                                    "RSS=" + (rssKb / 1024L) + "MB, PSS=" + (pssKb / 1024L) + "MB, importance=" + importance + (desc.isEmpty() ? "" : (" · " + desc)),
+                                    "Проверьте вкладку памяти и утечки экранов/подписок NotificationCenter.",
+                                    "ApplicationExitInfo", details, "exitinfo"));
+                            changed = true;
+                        }
+
+                        seenTs.add(ts);
+                        seenArr.put(ts);
+                        seenChanged = true;
+                    }
+
+                    if (seenChanged) {
+                        JSONArray trimmed = new JSONArray();
+                        int start = Math.max(0, seenArr.length() - 64);
+                        for (int i = start; i < seenArr.length(); i++) trimmed.put(seenArr.optLong(i));
+                        MaxTraceStore.writeTextAsync(MaxTraceStore.FILE_EXIT_SEEN, trimmed.toString());
+                    }
+                    if (changed) {
+                        persistAllSync();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "collectHistoricalExitCrashes err: " + t.getMessage());
+                }
+            }
+        }, "MaxTrace-ExitInfo");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String signalName(int status) {
+        switch (status) {
+            case 4: return "SIGILL";
+            case 5: return "SIGTRAP";
+            case 6: return "SIGABRT";
+            case 7: return "SIGBUS";
+            case 8: return "SIGFPE";
+            case 9: return "SIGKILL";
+            case 11: return "SIGSEGV";
+            case 15: return "SIGTERM";
+            default: return "signal " + status;
+        }
+    }
+
+    private static String readExitTraceSummary(Object info) {
+        InputStream is = null;
+        try {
+            Object obj = info.getClass().getMethod("getTraceInputStream").invoke(info);
+            if (!(obj instanceof InputStream)) return "";
+            is = (InputStream) obj;
+            byte[] buf = new byte[12288];
+            int total = 0;
+            while (total < buf.length) {
+                int n = is.read(buf, total, buf.length - total);
+                if (n <= 0) break;
+                total += n;
+            }
+            if (total <= 0) return "";
+            // Extract printable lines / .so references safely (works for both text ANR traces and protobuf tombstones)
+            StringBuilder sb = new StringBuilder();
+            StringBuilder cur = new StringBuilder();
+            int kept = 0;
+            for (int i = 0; i < total && kept < 40; i++) {
+                int b = buf[i] & 0xFF;
+                if (b >= 32 && b < 127) {
+                    cur.append((char) b);
+                } else {
+                    if (cur.length() >= 10) {
+                        String tok = cur.toString().trim();
+                        if (tok.contains(".so") || tok.contains("org.telegram") || tok.contains("com.extera")
+                                || tok.contains("chaquo") || tok.contains("SIG") || tok.contains("Abort")
+                                || tok.contains("at ") || tok.contains("main\"")) {
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append(tok.length() > 140 ? tok.substring(0, 140) : tok);
+                            kept++;
+                        }
+                    }
+                    cur.setLength(0);
+                }
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (is != null) {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -1476,11 +2405,34 @@ public class Main {
         sStoreDirty = true;
     }
 
-    public static void addIncident(IncidentRecord rec, boolean urgentFlush) {
+    private static void addIncidentLockedSafe(IncidentRecord rec) {
         synchronized (sIncidents) {
-            if (sIncidents.size() >= MAX_INCIDENTS) sIncidents.remove(0);
+            if ("leak".equals(rec.category) && rec.where != null && !rec.where.isEmpty()) {
+                for (int i = sIncidents.size() - 1; i >= Math.max(0, sIncidents.size() - 40); i--) {
+                    IncidentRecord ex = sIncidents.get(i);
+                    if ("leak".equals(ex.category) && rec.where.equals(ex.where)
+                            && Math.abs(rec.timestamp - ex.timestamp) < 60000L) {
+                        sIncidents.set(i, rec);
+                        return;
+                    }
+                }
+            }
+            if (sIncidents.size() >= MAX_INCIDENTS) {
+                int removeIdx = -1;
+                for (int i = 0; i < sIncidents.size(); i++) {
+                    if (!"crash".equals(sIncidents.get(i).category)) {
+                        removeIdx = i;
+                        break;
+                    }
+                }
+                sIncidents.remove(removeIdx >= 0 ? removeIdx : 0);
+            }
             sIncidents.add(rec);
         }
+    }
+
+    public static void addIncident(IncidentRecord rec, boolean urgentFlush) {
+        addIncidentLockedSafe(rec);
         sStoreDirty = true;
         if (urgentFlush) {
             persistDirtyAsync();
@@ -1648,6 +2600,8 @@ public class Main {
 
         PluginAttribution.refreshPluginCatalog();
         hookBaseFragment();
+        hookBulletinFactory();
+        hookBulletinShow();
         hookThreadStart();
         hookPluginsWatchdogExecution();
         hookNotificationCenter();
@@ -1655,6 +2609,10 @@ public class Main {
         hookRunOnUIThread();
         installUncaughtExceptionHandler();
         registerComponentCallbacks(ctx);
+        collectHistoricalExitCrashes(ctx);
+        scanCurrentSessionFileLog();
+        scanCurrentPidLogcat();
+        scheduleVisibleBulletinChecks();
 
         if (sTrackFps && sForeground) startFrameMonitor();
         if (sSamplerThread == null || !sSamplerThread.isAlive()) {

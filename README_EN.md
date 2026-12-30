@@ -21,7 +21,7 @@
 
 **MaxTrace** plugin for **exteraGram** and **AyuGram** clients.
 
-MaxTrace is a powerful leak, lag, and bug detector for other plugins (safe version of Culprit Detector).
+MaxTrace is a powerful leak, lag, and bug detector for other plugins.
 
 ---
 

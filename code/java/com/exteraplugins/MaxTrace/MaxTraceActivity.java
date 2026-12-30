@@ -472,8 +472,13 @@ public class MaxTraceActivity extends BaseFragment {
 
         int lagsCount;
         synchronized (Main.sLagRecords) { lagsCount = Main.sLagRecords.size(); }
-        int crashesCount;
-        synchronized (Main.sCrashRecords) { crashesCount = Main.sCrashRecords.size(); }
+        int crashesCount = 0;
+        for (Main.IncidentRecord ir : allIncidents) {
+            if ("crash".equals(ir.category)) crashesCount++;
+        }
+        synchronized (Main.sCrashRecords) {
+            if (Main.sCrashRecords.size() > crashesCount) crashesCount = Main.sCrashRecords.size();
+        }
         int bgHotCount;
         long bgCpuTotal = 0;
         synchronized (Main.STATS_LOCK) {
@@ -663,6 +668,31 @@ public class MaxTraceActivity extends BaseFragment {
         synchronized (Main.sIncidents) {
             out.addAll(Main.sIncidents);
         }
+        // Guarantee every CrashRecord is represented in the Incidents list even if older stores evicted it
+        synchronized (Main.sCrashRecords) {
+            for (Main.CrashRecord cr : Main.sCrashRecords) {
+                boolean exists = false;
+                for (Main.IncidentRecord ex : out) {
+                    if ("crash".equals(ex.category) && Math.abs(ex.timestamp - cr.timestamp) <= 5000L) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    String details = (cr.stackTrace != null ? cr.stackTrace : "")
+                            + ((cr.breadcrumbs != null && !cr.breadcrumbs.isEmpty()) ? ("\n\n" + cr.breadcrumbs) : "");
+                    out.add(new Main.IncidentRecord(
+                            cr.timestamp, "crash", "critical", cr.culprit,
+                            "Краш: " + PluginAttribution.shortClassName(cr.exceptionClass),
+                            (cr.message == null || cr.message.isEmpty()) ? cr.exceptionClass : (PluginAttribution.shortClassName(cr.exceptionClass) + ": " + cr.message),
+                            "Поток [" + cr.threadName + "]",
+                            "Thread [" + cr.threadName + "]",
+                            details.trim(),
+                            cr.sessionId
+                    ));
+                }
+            }
+        }
         // Append Python-collected historical cards if not already present
         if (pyCulprits != null) {
             for (int i = 0; i < pyCulprits.length(); i++) {
@@ -675,6 +705,7 @@ public class MaxTraceActivity extends BaseFragment {
                 String scope = o.optString("event_scope", "history");
                 String level = o.optString("alert_level", "alarm");
                 String catRaw = o.optString("cat", "other");
+                String details = o.optString("details", "");
                 long ts = o.optLong("ts_ms", 0);
 
                 String cat = "err";
@@ -685,15 +716,25 @@ public class MaxTraceActivity extends BaseFragment {
 
                 boolean dup = false;
                 for (Main.IncidentRecord ex : out) {
-                    if (ex.culprit.equals(culprit) && (ex.title.equals(label) || (!reason.isEmpty() && ex.reason.contains(reason)))) {
+                    boolean closeTime = (ts > 0 && ex.timestamp > 0 && Math.abs(ex.timestamp - ts) <= 15000L);
+                    if ("crash".equals(cat) && "crash".equals(ex.category) && closeTime) {
+                        dup = true;
+                        break;
+                    }
+                    if (ex.culprit.equals(culprit) && closeTime && ex.category.equals(cat)) {
+                        dup = true;
+                        break;
+                    }
+                    if (ex.culprit.equals(culprit) && ex.category.equals(cat) && ex.title.equals(label)
+                            && !reason.isEmpty() && ex.reason.contains(reason)) {
                         dup = true;
                         break;
                     }
                 }
                 if (!dup) {
                     String sid = "current".equals(scope) ? MaxTraceStore.SESSION_ID : "prev-py";
-                    out.add(new Main.IncidentRecord(ts, cat, "warning".equals(level) ? "warn" : "high",
-                            culprit, label, reason, "", where, "", sid));
+                    out.add(new Main.IncidentRecord(ts, cat, "crash".equals(cat) ? "critical" : ("warning".equals(level) ? "warn" : "high"),
+                            culprit, label, reason, "", where, details, sid));
                 }
             }
         }

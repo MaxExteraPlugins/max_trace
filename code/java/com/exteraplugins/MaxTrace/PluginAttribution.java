@@ -95,8 +95,17 @@ public final class PluginAttribution {
     private static volatile boolean sGetHookedMemberChecked = false;
     private static volatile Field sPartialHandleField = null;
     private static volatile boolean sPartialChecked = false;
+    private static volatile Method sPartialGetTargetMethod = null;
+    private static volatile Method sPartialGetMemberMethod = null;
     private static volatile Field sExecPluginIdField = null;
     private static volatile Method sExecGetPluginIdMethod = null;
+
+    // TTL cache for LSPHooker_<method> -> suspect plugin IDs (avoids reflecting hooksMap on every add/removeObserver)
+    private static final long SUSPECTS_CACHE_TTL_MS = 5000L;
+    private static volatile Map<String, String> sSuspectsByMethodCache = Collections.emptyMap();
+    private static volatile long sSuspectsCacheAtMs = 0L;
+    private static volatile int sSuspectsCacheHooksSize = -1;
+    private static final Object sSuspectsCacheLock = new Object();
 
     private PluginAttribution() {}
 
@@ -214,8 +223,72 @@ public final class PluginAttribution {
                     Object err = pObj.getClass().getMethod("getError").invoke(pObj);
                     meta.loadOrRuntimeError = (err instanceof Throwable) ? (Throwable) err : null;
                 } catch (Throwable ignored) {}
+                if (meta.loadOrRuntimeError == null) {
+                    try {
+                        Field fe = pObj.getClass().getDeclaredField("error");
+                        fe.setAccessible(true);
+                        Object err = fe.get(pObj);
+                        if (err instanceof Throwable) meta.loadOrRuntimeError = (Throwable) err;
+                    } catch (Throwable ignored) {}
+                }
             }
         } catch (Throwable ignored) {}
+    }
+
+    public static Map<String, String> readEnginePluginErrorMessages() {
+        HashMap<String, String> out = new HashMap<String, String>();
+        try {
+            Class<?> engCls = Class.forName("com.exteragram.messenger.plugins.PythonPluginsEngine");
+            Object eng = null;
+            try {
+                eng = engCls.getMethod("getInstance").invoke(null);
+            } catch (Throwable ignored) {
+                try {
+                    Object comp = engCls.getField("Companion").get(null);
+                    if (comp != null) eng = comp.getClass().getMethod("getInstance").invoke(comp);
+                } catch (Throwable ignored2) {}
+            }
+            if (eng == null) {
+                Object pc = getPluginsController();
+                if (pc != null) {
+                    try {
+                        Field fEngines = pc.getClass().getDeclaredField("engines");
+                        fEngines.setAccessible(true);
+                        Object mObj = fEngines.get(pc);
+                        if (mObj instanceof Map) {
+                            for (Object v : ((Map<?, ?>) mObj).values()) {
+                                if (v != null && v.getClass().getName().contains("PythonPluginsEngine")) {
+                                    eng = v;
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (eng == null) return out;
+            Field fInst = eng.getClass().getDeclaredField("pluginInstances");
+            fInst.setAccessible(true);
+            Object mapObj = fInst.get(eng);
+            if (!(mapObj instanceof Map)) return out;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) mapObj).entrySet()) {
+                if (e.getKey() == null || e.getValue() == null) continue;
+                String pid = String.valueOf(e.getKey());
+                if (Main.TAG.equals(pid)) continue;
+                Object pyObj = e.getValue();
+                try {
+                    Object errObj = pyObj.getClass().getMethod("callAttr", String.class, Object[].class)
+                            .invoke(pyObj, "get", new Object[]{"error_message"});
+                    if (errObj != null) {
+                        String msg = String.valueOf(errObj);
+                        if (!msg.isEmpty() && !"None".equals(msg) && !"null".equals(msg)) {
+                            out.put(pid, msg);
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private static String safeCallStr(Object obj, String method, String fallback) {
@@ -345,9 +418,21 @@ public final class PluginAttribution {
                 if (fh != null) {
                     Object handle = fh.get(rec);
                     if (handle != null) {
-                        Object target = handle.getClass().getMethod("getTarget").invoke(handle);
+                        Method gt = sPartialGetTargetMethod;
+                        if (gt == null) {
+                            gt = handle.getClass().getMethod("getTarget");
+                            gt.setAccessible(true);
+                            sPartialGetTargetMethod = gt;
+                        }
+                        Object target = gt.invoke(handle);
                         if (target != null) {
-                            Object memObj = target.getClass().getMethod("getMember").invoke(target);
+                            Method gm = sPartialGetMemberMethod;
+                            if (gm == null) {
+                                gm = target.getClass().getMethod("getMember");
+                                gm.setAccessible(true);
+                                sPartialGetMemberMethod = gm;
+                            }
+                            Object memObj = gm.invoke(target);
                             if (memObj instanceof Member) return (Member) memObj;
                         }
                     }
@@ -359,33 +444,60 @@ public final class PluginAttribution {
 
     /**
      * Resolves an LSPHooker_<method> name back to all plugins that hooked <method>.
+     * Uses a short TTL cache to avoid scanning PluginsController.hooks via reflection on hot UI paths.
      */
     public static String findSuspectsForHookedMethod(String methodName) {
         if (methodName == null || methodName.isEmpty()) return null;
         Map<?, ?> hooksMap = getHooksMap();
         if (hooksMap == null || hooksMap.isEmpty()) return null;
-        LinkedHashSet<String> found = new LinkedHashSet<String>();
-        try {
-            for (Map.Entry<?, ?> e : hooksMap.entrySet()) {
-                if (!(e.getKey() instanceof String) || !(e.getValue() instanceof Collection)) continue;
-                String pid = (String) e.getKey();
-                if (Main.TAG.equals(pid)) continue;
-                for (Object rec : (Collection<?>) e.getValue()) {
-                    Member mem = extractHookedMember(rec);
-                    if (mem != null && methodName.equals(mem.getName())) {
-                        found.add(pid);
-                        break;
+        long now = System.currentTimeMillis();
+        int curSize = hooksMap.size();
+        Map<String, String> cache = sSuspectsByMethodCache;
+        if (now - sSuspectsCacheAtMs > SUSPECTS_CACHE_TTL_MS || curSize != sSuspectsCacheHooksSize) {
+            synchronized (sSuspectsCacheLock) {
+                now = System.currentTimeMillis();
+                if (now - sSuspectsCacheAtMs > SUSPECTS_CACHE_TTL_MS || curSize != sSuspectsCacheHooksSize) {
+                    HashMap<String, LinkedHashSet<String>> tmp = new HashMap<String, LinkedHashSet<String>>();
+                    try {
+                        for (Map.Entry<?, ?> e : hooksMap.entrySet()) {
+                            if (!(e.getKey() instanceof String) || !(e.getValue() instanceof Collection)) continue;
+                            String pid = (String) e.getKey();
+                            if (Main.TAG.equals(pid)) continue;
+                            for (Object rec : (Collection<?>) e.getValue()) {
+                                Member mem = extractHookedMember(rec);
+                                if (mem != null) {
+                                    String mName = mem.getName();
+                                    if (mName != null && !mName.isEmpty()) {
+                                        LinkedHashSet<String> set = tmp.get(mName);
+                                        if (set == null) {
+                                            set = new LinkedHashSet<String>();
+                                            tmp.put(mName, set);
+                                        }
+                                        set.add(pid);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    HashMap<String, String> built = new HashMap<String, String>(tmp.size());
+                    for (Map.Entry<String, LinkedHashSet<String>> e : tmp.entrySet()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (String s : e.getValue()) {
+                            if (sb.length() > 0) sb.append(", ");
+                            sb.append(s);
+                        }
+                        built.put(e.getKey(), sb.toString());
                     }
+                    cache = built;
+                    sSuspectsByMethodCache = cache;
+                    sSuspectsCacheAtMs = now;
+                    sSuspectsCacheHooksSize = curSize;
+                } else {
+                    cache = sSuspectsByMethodCache;
                 }
             }
-        } catch (Throwable ignored) {}
-        if (found.isEmpty()) return null;
-        StringBuilder sb = new StringBuilder();
-        for (String s : found) {
-            if (sb.length() > 0) sb.append(", ");
-            sb.append(s);
         }
-        return sb.toString();
+        return cache.get(methodName);
     }
 
     public static boolean isLikelyPluginClass(String clsName) {
@@ -431,15 +543,19 @@ public final class PluginAttribution {
         }
 
         // 2. Stacktrace inspection
-        String lspMethodName = null;
+        ArrayList<String> lspMethodNames = null;
         if (stack != null) {
             for (StackTraceElement elem : stack) {
                 String cls = elem.getClassName();
                 if (cls == null) continue;
                 if (cls.startsWith("com.exteraplugins.MaxTrace")) continue;
 
-                if (lspMethodName == null && cls.startsWith("LSPHooker_")) {
-                    lspMethodName = elem.getMethodName();
+                if (cls.startsWith("LSPHooker_")) {
+                    String mn = elem.getMethodName();
+                    if (mn != null && !mn.isEmpty()) {
+                        if (lspMethodNames == null) lspMethodNames = new ArrayList<String>();
+                        if (!lspMethodNames.contains(mn)) lspMethodNames.add(mn);
+                    }
                 }
                 if (cls.startsWith("com.exteraplugins.")) {
                     return formatPluginLabel(extractSegmentAfter(cls, "com.exteraplugins."), "Plugin: ");
@@ -476,12 +592,24 @@ public final class PluginAttribution {
             }
         }
 
-        // 4. Resolve LSPHooker_<method> against PluginsController.hooks
-        if (lspMethodName != null) {
-            String suspects = findSuspectsForHookedMethod(lspMethodName);
-            if (suspects != null && !suspects.isEmpty()) {
-                String firstPid = suspects.contains(",") ? suspects.split(",")[0].trim() : suspects.trim();
-                return formatPluginLabel(firstPid, "Hook [" + lspMethodName + "]: ");
+        // 4. Resolve ALL LSPHooker_<method> frames against PluginsController.hooks
+        if (lspMethodNames != null && !lspMethodNames.isEmpty()) {
+            for (String mn : lspMethodNames) {
+                String suspects = findSuspectsForHookedMethod(mn);
+                if (suspects != null && !suspects.isEmpty()) {
+                    String[] parts = suspects.split(",");
+                    if (parts.length == 1) {
+                        return formatPluginLabel(parts[0].trim(), "Hook [" + mn + "]: ");
+                    }
+                    StringBuilder sb = new StringBuilder();
+                    int show = Math.min(parts.length, 3);
+                    for (int i = 0; i < show; i++) {
+                        if (i > 0) sb.append(", ");
+                        sb.append(prettyPlugin(parts[i].trim()));
+                    }
+                    if (parts.length > show) sb.append(" +").append(parts.length - show);
+                    return "Hook [" + mn + "]: " + sb.toString();
+                }
             }
         }
 
@@ -526,6 +654,34 @@ public final class PluginAttribution {
             depth++;
         }
         return detectCulprit(thread, t.getStackTrace());
+    }
+
+    public static String formatHookSuspectsForThrowable(Throwable t) {
+        if (t == null) return "";
+        StringBuilder sb = new StringBuilder();
+        LinkedHashSet<String> seenMethods = new LinkedHashSet<String>();
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 12) {
+            StackTraceElement[] st = cur.getStackTrace();
+            if (st != null) {
+                for (StackTraceElement el : st) {
+                    String cls = el.getClassName();
+                    if (cls != null && cls.startsWith("LSPHooker_")) {
+                        String mn = el.getMethodName();
+                        if (mn != null && !mn.isEmpty() && seenMethods.add(mn)) {
+                            String suspects = findSuspectsForHookedMethod(mn);
+                            if (sb.length() > 0) sb.append('\n');
+                            sb.append("Hooked ").append(mn).append(" -> ")
+                                    .append((suspects != null && !suspects.isEmpty()) ? suspects : "unresolved");
+                        }
+                    }
+                }
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return sb.toString();
     }
 
     public static boolean isPluginCulprit(String culprit) {

@@ -36,6 +36,7 @@ public final class MaxTraceStore {
     public static final String FILE_NETWORK = "mt_network_alerts.json";
     public static final String FILE_INCIDENTS = "mt_incidents.json";
     public static final String FILE_SESSION = "mt_session_meta.json";
+    public static final String FILE_EXIT_SEEN = "mt_exit_seen.json";
 
     private static volatile File sPrimaryDir = null;
     private static volatile File sExternalMirrorDir = null;
