@@ -56,8 +56,8 @@ import de.robv.android.xposed.XposedBridge;
 
 public class Main {
     public static final String TAG = "MaxTrace";
-    public static final String VERSION = "1.2.10";
-    public static final int VERSION_CODE = 22;
+    public static final String VERSION = "1.2.13";
+    public static final int VERSION_CODE = 23;
 
     // Config flags
     public static volatile boolean sTrackScreens = true;

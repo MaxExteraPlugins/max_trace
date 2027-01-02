@@ -106,7 +106,7 @@ except Exception:
 
 __id__ = "MaxTrace"
 __name__ = "MaxTrace"
-__version__ = "1.2.12"
+__version__ = "1.2.13"
 _CULPRIT_DETECTOR_SELF_MARKER = "CULPRIT_DETECTOR_SELF_MARKER_v1"
 __description__ = "MaxTrace — мощный детектор утечек, лагов и багов других плагинов [thx chestertech]"
 __author__ = "@itNotMax - @MaxExteraPlugins"
@@ -416,6 +416,8 @@ _CD_EN = {
     "Файлов в архиве: %d": "Files in archive: %d",
     "Ошибка упаковки: %s": "Archive error: %s",
     "Экспорт отчёта и логов": "Export report & logs",
+    "Сохранять логи на устройство": "Save logs to device",
+    "Сохранять отчёты и .txt-логи в Download/MaxTrace": "Save reports and .txt logs to Download/MaxTrace",
     "Сохранить и отправить архив с крашами и логами": "Save and share archive with crashes and logs",
     "Мониторинг": "Monitoring",
     "Фризы и зависания": "Freezes & stalls",
@@ -476,10 +478,11 @@ _SELF_ID = __id__
 _PRIO_MAX = 10000
 _D3_THREADSTART_ON = True
 _DIR_CANDIDATES = [
-    "/storage/emulated/0/Download/CulpritDetector",
-    "/sdcard/Download/CulpritDetector",
-    "/storage/sdcard0/Download/CulpritDetector",
+    "/storage/emulated/0/Download/MaxTrace",
+    "/sdcard/Download/MaxTrace",
+    "/storage/sdcard0/Download/MaxTrace",
 ]
+_SAVE_LOGS_ON = True
 def _resolve_dir(cands):
     for _c in cands:
         try:
@@ -491,9 +494,35 @@ def _resolve_dir(cands):
         except Exception:
             continue
     return cands[0]
-_DIR = _resolve_dir(_DIR_CANDIDATES)
+def _apply_save_logs_mode(enabled):
+    global _SAVE_LOGS_ON, _MOMENT_AUTOCAP_ON, _DIR, _LOG_PATH
+    on = bool(enabled)
+    _SAVE_LOGS_ON = on
+    _MOMENT_AUTOCAP_ON = on
+    if on:
+        _DIR = _resolve_dir(_DIR_CANDIDATES)
+        _ext_dir = _DIR or ""
+    else:
+        _DIR = _app_priv_dir() or ""
+        _ext_dir = ""
+        with _LOG_LOCK:
+            _LOG_PATH = None
+        try:
+            if _CRUMB is not None:
+                _CRUMB.path = None
+        except Exception:
+            pass
+    try:
+        if _DEX.is_loaded():
+            _DEX.call("pySetExternalDir", str(_ext_dir))
+    except Exception:
+        pass
+    return _DIR
+_DIR = ""
 def _data_path(name):
     try:
+        if not _DIR:
+            return None
         d = File(_DIR)
         if not d.exists(): d.mkdirs()
         return File(d, name).getAbsolutePath()
@@ -687,6 +716,11 @@ def _prune_old_files(dir_path, prefix, suffix, keep):
 def _init_log():
     global _LOG_PATH, _LOG_WRITER_RUN
     _LOG_WRITER_RUN = True
+    if not _SAVE_LOGS_ON or not _DIR:
+        with _LOG_LOCK:
+            _LOG_PATH = None
+        _log_writer_ensure()
+        return
     try:
         d = File(_DIR)
         if not d.exists(): d.mkdirs()
@@ -2284,6 +2318,8 @@ class _CrumbFile:
     NAME = "last_breadcrumb.txt"
     def __init__(self):
         self.path = None; self._lock = threading.Lock()
+        if not _SAVE_LOGS_ON or not _DIR:
+            return
         try:
             d = File(_DIR)
             if not d.exists(): d.mkdirs()
@@ -2383,6 +2419,8 @@ def _exitinfo_latest(max_age_ms=600000, own_only=True, limit=8):
 _B34_BLAMELESS = {3, 8, 10, 11, 12, 14, 15, 16}
 def _b34_path(name):
     try:
+        if not _DIR:
+            return None
         d = File(_DIR)
         if not d.exists(): d.mkdirs()
         return File(d, name).getAbsolutePath()
@@ -3556,7 +3594,7 @@ def _aw_mirror_list():
             for nm in names:
                 try:
                     if nm.endswith(".stage"): continue
-                    if not (nm.endswith(".json") or nm.endswith(".txt") or nm in ("culprit_journal.bin", "culprit_journal.bin.1", "culprit_tracer_report.txt.1", "culprit_tracer_report.logcat.txt.1") or _rc_is_quarantine_name(nm) or _rc_is_stale_processing(os.path.join(pd, nm), nm)): continue
+                    if not (nm.endswith(".json") or nm.endswith(".txt") or nm in ("maxtrace_journal.bin", "maxtrace_journal.bin.1", "maxtrace_tracer_report.txt.1", "maxtrace_tracer_report.logcat.txt.1") or _rc_is_quarantine_name(nm) or _rc_is_stale_processing(os.path.join(pd, nm), nm)): continue
                     out.append(File(pd, nm).getAbsolutePath())
                 except Exception: pass
     except Exception: pass
@@ -3771,7 +3809,7 @@ _MOMENT_FAM_TS = {}
 _MOMENT_SKIP = ("client_lowmem.json", "client_trim_unavailable.json", "client_lowmem_unavailable.json", "self_overhead.json")
 _MOMENT_SRC_MAP = None
 
-_MOMENT_INDEX_NAME = "culprit_moment_index.json"
+_MOMENT_INDEX_NAME = "maxtrace_moment_index.json"
 _MOMENT_INDEX_MAX = 500
 _MOMENT_FILES_MAX = 200
 _MOMENT_FILES_BYTES = 25 * 1024 * 1024
@@ -3810,10 +3848,12 @@ def _moment_event_prefix(base, center_ms):
         return "%s_%s" % (base, center_ms)
 
 def _moment_filename(base, center_ms, culprit=None):
-    return "culprit_moment_%s.txt" % _moment_event_id(base, center_ms, culprit)
+    return "maxtrace_moment_%s.txt" % _moment_event_id(base, center_ms, culprit)
 
 def _moment_index_path():
     try:
+        if not _DIR:
+            return None
         return os.path.join(_DIR, _MOMENT_INDEX_NAME)
     except Exception:
         return None
@@ -3864,7 +3904,8 @@ def _moment_prune_files():
     try:
         import glob as _glob2
         dirs = []
-        try: dirs.append(_DIR)
+        try:
+            if _DIR: dirs.append(_DIR)
         except Exception: pass
         try:
             _md = _app_priv_dir()
@@ -3875,7 +3916,7 @@ def _moment_prune_files():
             if not d:
                 continue
             try:
-                for p in _glob2.glob(os.path.join(d, "culprit_moment_*.txt")):
+                for p in _glob2.glob(os.path.join(d, "maxtrace_moment_*.txt")):
                     try:
                         st = os.stat(p)
                         entries.append((st.st_mtime, st.st_size, p, os.path.basename(p)))
@@ -3957,16 +3998,17 @@ def _moment_find_existing_path(base, center_ms, culprit=None):
         pass
     try:
         if prefix:
-            cands.append("culprit_moment_%s.txt" % prefix)
+            cands.append("maxtrace_moment_%s.txt" % prefix)
     except Exception:
         pass
     for fn in cands:
         if not fn:
             continue
         try:
-            p1 = os.path.join(_DIR, fn)
-            if os.path.exists(p1):
-                return p1
+            if _DIR:
+                p1 = os.path.join(_DIR, fn)
+                if os.path.exists(p1):
+                    return p1
         except Exception:
             pass
         try:
@@ -4340,8 +4382,8 @@ def _moment_write_text(target, body):
                 ok = True
         except Exception:
             pass
-    if ok and target and os.path.basename(target).startswith("culprit_moment_"):
-        _prune_old_files(os.path.dirname(target), "culprit_moment_", ".txt", 40)
+    if ok and target and os.path.basename(target).startswith("maxtrace_moment_"):
+        _prune_old_files(os.path.dirname(target), "maxtrace_moment_", ".txt", 40)
     return ok
 
 def _breadcrumb_slice(center_ms, pre_ms, post_ms, max_lines=400):
@@ -4567,6 +4609,8 @@ def _moment_capture_worker(key, base, label, emoji, culprit, center, rec=None):
                        strong_path_status="not_established", evidence_status="gc_request_survival_only",
                        confidence=_view["confidence"], attribution=False, reason=_view["reason"],
                        verdict="DESTROYED SCREEN OBSERVED AFTER GC REQUESTS")
+        if not _SAVE_LOGS_ON or not _DIR:
+            return
         fn = _moment_filename(base, center, culprit)
         target = os.path.join(_DIR, fn)
         event_id = _moment_event_id(base, center, culprit)
@@ -4881,8 +4925,8 @@ def _send_logs_collect(base_path, mirror_paths):
                             add(child.path, arc, mirror)
             except Exception as exc:
                 skip(rel, "list:"+type(exc).__name__)
-    root = os.path.realpath(str(base_path))
-    if os.path.isdir(root):
+    root = os.path.realpath(str(base_path)) if base_path else ""
+    if root and os.path.isdir(root):
         walk(root)
     for path in mirror_paths or ():
         name = os.path.basename(str(path))
@@ -4911,10 +4955,11 @@ def _send_logs_collect(base_path, mirror_paths):
         scanned_entries=visited, skipped=skipped, skipped_list_truncated=len(skipped)>=256,
         snapshot_atomic=False, scope="detector folder and known detector-private tester subtrees")
 
-def _send_logs_extras(names):
+def _send_logs_extras(names, target_dir=None):
 
     out = []
     _errs = []
+    _out_base = target_dir or _DIR
     try: _aw_cleanup_stale_tmp()
     except Exception: pass
     try:
@@ -4929,11 +4974,12 @@ def _send_logs_extras(names):
         tail = allln[-1200:]
         body = ("MaxTrace send-logs current logcat\ncaptured=%s\nlines=%d\n%s\n" %
                 (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()), len(tail), "=" * 60)) + "\n".join(tail)
-        _p = os.path.join(_DIR, "send_logs_current_logcat.txt")
-        if _moment_write_text(_p, body):
-            _rp = _extras_real_path(_p)
-            if _rp:
-                out.append(_rp)
+        if _out_base:
+            _p = os.path.join(_out_base, "send_logs_current_logcat.txt")
+            if _moment_write_text(_p, body):
+                _rp = _extras_real_path(_p)
+                if _rp:
+                    out.append(_rp)
     except Exception as e:
         _errs.append("current_logcat: %s" % e)
     try:
@@ -4946,7 +4992,7 @@ def _send_logs_extras(names):
                 continue
             if x not in seen:
                 seen.add(x); nmu.append(x)
-        moment = [x for x in nmu if x.startswith("culprit_moment_") and x.endswith(".txt")]
+        moment = [x for x in nmu if x.startswith("maxtrace_moment_") and x.endswith(".txt")]
         _man_verdict_exact = ("client_leak.json", "client_lowmem.json", "client_oom_killed.json",
                               "hook_exception_flood.json", "native_crash_history.json",
                               "client_objects_leak.json", "nc_observers_leak.json", "queue_retention_verdict.json",
@@ -4980,11 +5026,12 @@ def _send_logs_extras(names):
             "native_lib": native,
             "errors": _errs,
         }
-        _pm = os.path.join(_DIR, "archive_manifest.json")
-        if _moment_write_text(_pm, json.dumps(man, ensure_ascii=False, indent=2)):
-            _rpm = _extras_real_path(_pm)
-            if _rpm:
-                out.append(_rpm)
+        if _out_base:
+            _pm = os.path.join(_out_base, "archive_manifest.json")
+            if _moment_write_text(_pm, json.dumps(man, ensure_ascii=False, indent=2)):
+                _rpm = _extras_real_path(_pm)
+                if _rpm:
+                    out.append(_rpm)
     except Exception as e:
         try: _log("send_logs: manifest err: %s" % e)
         except Exception: pass
@@ -5005,7 +5052,7 @@ def _aw_atomic_tmp_parse(name):
         pass
     return None
 
-_UPD_MARK_NAME = "culprit_detector.version.json"
+_UPD_MARK_NAME = "maxtrace.version.json"
 
 def _upd_vtuple(v):
     try:
@@ -5128,7 +5175,7 @@ def _atomic_json_write(path, data, max_len=None, dedup=False):
     return _ok
 
 
-_JRN_FILE_NAME = "culprit_journal.bin"
+_JRN_FILE_NAME = "maxtrace_journal.bin"
 _JEV_BOOT = 1; _JEV_SELF_KILL = 2; _JEV_RESTART_PERMIT = 3; _JEV_CRASH_PERMIT = 4
 _JEV_ANR_STALL = 5; _JEV_OOM_BREACH = 6; _JEV_PERSIST_FAIL = 7; _JEV_NATIVE_CRASH = 8; _JEV_HANDLER_REARM = 9; _JEV_HANDLER_AUDIT = 10; _JEV_KERNEL_DISP = 11; _JEV_KERNEL_RECLAIM = 12; _JEV_DLCLOSE_SKIP = 13; _JEV_DL_EVENT = 14; _JEV_TRACER_THROTTLE = 15; _JEV_OOM_THROW = 16
 _PREV_SESSION_SAFE_MODE = None
@@ -5380,16 +5427,16 @@ def _jrn_materialize_native_crash():
             _log("Block#35 (+PW): verdict write err: %s" % _ew)
         _log("Block#35 (+PW): NATIVE_CRASH вердикт восстановлен из журнала (persisted=%r signo=%s so=%r kind=%s pc=%s cp=%r)" % (_ok, _signo, _so, _kind, _pc, rec.get("culprit_pid")))
         try:
-            _nhp = File(_DIR, _NATIVE_CRASH_HISTORY_NAME).getAbsolutePath()
+            _nhp = File(_DIR, _NATIVE_CRASH_HISTORY_NAME).getAbsolutePath() if _DIR else None
             _nhist = []
-            _nhrp = _rc_read_path(_nhp)
+            _nhrp = _rc_read_path(_nhp) if _nhp else None
             if _nhrp:
                 try:
                     with open(_nhrp, "r", encoding="utf-8") as _fnh:
                         _nhist = list(json.load(_fnh))
                 except Exception:
                     _nhist = []
-            if not any(isinstance(_h, dict) and _h.get("ts") == _ts for _h in _nhist):
+            if _nhp and not any(isinstance(_h, dict) and _h.get("ts") == _ts for _h in _nhist):
                 _nhist.append(rec)
                 _atomic_json_write(_nhp, _nhist[-_NATIVE_CRASH_HISTORY_MAX:], _NATIVE_CRASH_HISTORY_MAX)
                 _log("Block#35 (+PW): native_crash_history.json дополнен из журнала (signo=%s -> всего=%d)" % (_signo, min(len(_nhist), _NATIVE_CRASH_HISTORY_MAX)))
@@ -5571,9 +5618,9 @@ def _jrn_boot_consume():
         _log("Block#35 (+ON): cd_jrn_start err: %r" % (_js,))
 
 
-_TRC_FILE_NAME = "culprit_tracer_report.txt"
-_TRC_EXIT_NAME = "culprit_tracer_report.exit.txt"
-_TRC_LCSNAP_NAME = "culprit_tracer_report.logcat.txt"
+_TRC_FILE_NAME = "maxtrace_tracer_report.txt"
+_TRC_EXIT_NAME = "maxtrace_tracer_report.exit.txt"
+_TRC_LCSNAP_NAME = "maxtrace_tracer_report.logcat.txt"
 _TRC_LOGCAT_SNAPSHOT_ON = True
 _TRC_LOGCAT_BUDGET_MS = 500
 _TRC_LOGCAT_LINES = 1500
@@ -7172,6 +7219,8 @@ def _jc(name):
 
 def _oom_path(name=None):
     try:
+        if not _DIR:
+            return None
         d = File(_DIR)
         if not d.exists(): d.mkdirs()
         return File(d, name or _OOM_FILE_NAME).getAbsolutePath()
@@ -12832,6 +12881,8 @@ def _b42_hprof_dump(reason):
     _B42_HPROF_LAST[0] = now
     raw = None
     try:
+        if not _DIR:
+            return None
         d = File(_DIR, _B42_HPROF_DIRNAME)
         if not d.exists():
             d.mkdirs()
@@ -16921,15 +16972,15 @@ def _read_native_crash():
         except Exception as _env:
             _log("native_crash_verdict write err: %s" % _env)
         try:
-            _nhp = File(_DIR, _NATIVE_CRASH_HISTORY_NAME).getAbsolutePath()
+            _nhp = File(_DIR, _NATIVE_CRASH_HISTORY_NAME).getAbsolutePath() if _DIR else None
             _nhist = []
-            _nhrp = _rc_read_path(_nhp)
+            _nhrp = _rc_read_path(_nhp) if _nhp else None
             if _nhrp:
                 try:
                     with open(_nhrp, "r", encoding="utf-8") as _fnh: _nhist = list(json.load(_fnh))
                 except Exception: _nhist = []
             _rts = rec.get("ts")
-            if not any(isinstance(_h, dict) and _h.get("ts") == _rts for _h in _nhist):
+            if _nhp and not any(isinstance(_h, dict) and _h.get("ts") == _rts for _h in _nhist):
                 _nhist.append(rec)
                 _atomic_json_write(_nhp, _nhist[-_NATIVE_CRASH_HISTORY_MAX:], _NATIVE_CRASH_HISTORY_MAX)
                 _log("Block#4C +GO: native_crash_history.json дополнен (signo=%s cause=%s -> всего=%d)"
@@ -20015,6 +20066,8 @@ def _b28_read_logcat(prefilter=True, deadline=None, read_state=None):
 def _b28_read_drop_files():
     texts = []
     try:
+        if not _DIR:
+            return texts
         import glob as _glob
         gref_dump = os.path.join(_DIR, _GLOBALREF_DUMP_NAME)
         cands = [gref_dump]
@@ -20595,6 +20648,8 @@ def _b28_prune_stale_verdicts():
         try: _atomic_json_write(p, keep, _GLOBALREF_FAILS_MAX)
         except Exception: pass
         try:
+            if not _DIR:
+                return
             hp = File(_DIR, "globalref_history.json").getAbsolutePath()
             hist = []
             _hrp = _rc_read_path(hp)
@@ -24448,9 +24503,16 @@ class Plugin(BasePlugin):
 
     def _heavy_on_plugin_load(self):
         try:
+            _save_logs = bool(self.get_setting("save_logs_to_device", True))
+        except Exception:
+            _save_logs = True
+        try:
+            _apply_save_logs_mode(_save_logs)
+        except Exception as _esl:
+            _log(f"MaxTrace: save logs mode err: {_esl}")
+        try:
             _DEX.load()
-            if _DIR:
-                _DEX.call("pySetExternalDir", str(_DIR))
+            _DEX.call("pySetExternalDir", str(_DIR) if (_save_logs and _DIR) else "")
             _thrs = [150, 250, 500, 750]
             try:
                 _ti = int(self.get_setting("mt_threshold_idx", 1))
@@ -24463,7 +24525,7 @@ class Plugin(BasePlugin):
             _tr_fps = bool(self.get_setting("mt_track_fps", True))
             _DEX.call("pyInit", _tr_scr, _tr_lag, jint(_thr_ms))
             _DEX.call("pyUpdateProfilerConfig", _tr_scr, _tr_lag, jint(_thr_ms), _tr_cpu, _tr_fps)
-            _log("MaxTrace: DEX layer v1.2.2 (Profiler, Store, M3 UI) activated")
+            _log(f"MaxTrace: DEX layer v{__version__} (Profiler, Store, M3 UI) activated")
         except Exception as _edex:
             _log(f"MaxTrace: DEX init error: {_edex}")
         if self._startup_stop.is_set() or globals().get("_CP_LIFECYCLE") == "unloading":
@@ -25112,7 +25174,7 @@ class Plugin(BasePlugin):
                         _r["event_type"] = "cxx_exception"
                         _r["tombstone_norm_version"] = 1
                         _cxa_ui.append(_r)
-                    if _cxa_ui:
+                    if _cxa_ui and _DIR:
                         _cxa_p = File(_DIR, "cxa_verdict.json").getAbsolutePath()
                         _cur_cxa = []
                         _rp_cxa = _rc_read_path(_cxa_p)
@@ -25892,11 +25954,13 @@ class Plugin(BasePlugin):
         try:
             import os, json, glob
             for src in self._UI_VERDICT_SOURCES:
-                pattern = _DIR + "/" + src[0]
-                try:
-                    paths = glob.glob(pattern)
-                except Exception:
-                    paths = []
+                paths = []
+                if _DIR:
+                    pattern = os.path.join(_DIR, src[0])
+                    try:
+                        paths = glob.glob(pattern)
+                    except Exception:
+                        paths = []
                 try:
                     mp_pat = _aw_mirror_path(src[0])
                     if mp_pat:
@@ -26424,7 +26488,7 @@ class Plugin(BasePlugin):
                             self._t(c.get("actor_label", "Виноват: %s")) % c.get("culprit", "?"),
                             self._t("Когда: %s") % self._ui_when(c.get("ts", 0))]
                     if center: head.append("crash_ts=%d  window=-%dms/+%dms" % (center, PRE_MS, POST_MS))
-                    if _card_base and center: head.append("event_id=%s  source=%s" % (_moment_event_id(_card_base, center, (c.get("culprit_raw") or c.get("culprit"))), _card_base))
+                    if _SAVE_LOGS_ON and _DIR and _card_base and center: head.append("event_id=%s  source=%s" % (_moment_event_id(_card_base, center, (c.get("culprit_raw") or c.get("culprit"))), _card_base))
                     if tail_mode: head.append(self._t("(точное время не найдено — показан хвост logcat)"))
                     if _iw_sealed: head.append("[+IW] logcat sealed by host - slice may be incomplete")
                     if _iy_stale: head.append("[+IY] logcat stale (newest ts older than window)")
@@ -26440,7 +26504,7 @@ class Plugin(BasePlugin):
                     head.append("=" * 60)
                     body = "\n".join(head) + "\n" + "\n".join(_dd_lines)
                     n = len(picked)
-                    if _card_base and center:
+                    if _SAVE_LOGS_ON and _DIR and _card_base and center:
                         try:
                             _fn = _moment_filename(_card_base, center, (c.get("culprit_raw") or c.get("culprit")))
                             _tp = os.path.join(_DIR, _fn)
@@ -26456,14 +26520,14 @@ class Plugin(BasePlugin):
                         AppLoader = jclass("org.telegram.messenger.ApplicationLoader")
                         ctx = AppLoader.applicationContext
                         cache = ctx.getExternalCacheDir() or ctx.getCacheDir()
-                        out_dir = _File(cache, "culprit_logs")
+                        out_dir = _File(cache, "maxtrace_logs")
                         try:
                             if not out_dir.exists(): out_dir.mkdirs()
                             if not (out_dir.exists() and out_dir.isDirectory()): out_dir = cache
                         except Exception:
                             out_dir = cache
                         stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                        txt_file = _File(out_dir, "culprit_moment_%s.txt" % stamp)
+                        txt_file = _File(out_dir, "maxtrace_moment_%s.txt" % stamp)
                         txt_path = str(txt_file.getAbsolutePath())
                         with open(txt_path, "w", encoding="utf-8", errors="replace") as _wf:
                             _wf.write(body)
@@ -26500,16 +26564,14 @@ class Plugin(BasePlugin):
             from java.io import File as _File, FileInputStream, FileOutputStream
             from java.util.zip import ZipOutputStream, ZipEntry
 
-            base = _File(_DIR)
-            if (not base.exists()) or (not base.isDirectory()):
-                _note("show_info", self._t("Папка логов пуста")); return
+            _base_path = str(_File(_DIR).getAbsolutePath()) if _DIR else ""
             _mirror_error = None
             try:
                 _mirror_paths = _aw_mirror_list()
             except Exception as _mirror_exc:
                 _mirror_paths = []
                 _mirror_error = "mirror_list:" + type(_mirror_exc).__name__
-            selected, export_coverage = _send_logs_collect(str(base.getAbsolutePath()), _mirror_paths)
+            selected, export_coverage = _send_logs_collect(_base_path, _mirror_paths)
             if _mirror_error:
                 export_coverage["skipped"].append(dict(path="private_mirrors", reason=_mirror_error))
             files = [_File(os.path.realpath(item[0])) for item in selected]
@@ -26522,7 +26584,7 @@ class Plugin(BasePlugin):
             AppLoader = jclass("org.telegram.messenger.ApplicationLoader")
             ctx = AppLoader.applicationContext
             cache = ctx.getExternalCacheDir() or ctx.getCacheDir()
-            out_dir = _File(cache, "culprit_logs")
+            out_dir = _File(cache, "maxtrace_logs")
             try:
                 if not out_dir.exists():
                     out_dir.mkdirs()
@@ -26531,11 +26593,12 @@ class Plugin(BasePlugin):
             except Exception:
                 out_dir = cache
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime()) + "_%d" % time.monotonic_ns()
-            zip_file = _File(out_dir, "culprit_logs_%s.zip" % stamp)
+            zip_file = _File(out_dir, "maxtrace_logs_%s.zip" % stamp)
             try:
                 _xnames = list(archive_names)
                 _xpos = {name:index for index,name in enumerate(archive_names)}
-                for _ep in (_send_logs_extras(_xnames + ["archive_export_coverage.json", "archive_export_result.json"]) or []):
+                _extras_dir = str(out_dir.getAbsolutePath()) if (not _SAVE_LOGS_ON or not _DIR) else None
+                for _ep in (_send_logs_extras(_xnames + ["archive_export_coverage.json", "archive_export_result.json"], target_dir=_extras_dir) or []):
                     try:
                         _epf = _File(os.path.realpath(str(_ep)))
                         if _epf.isFile() and _epf.length() > 0:
@@ -26939,6 +27002,24 @@ class Plugin(BasePlugin):
 
     def on_settings_changed(self, key=None, value=None):
         return
+
+    def _on_save_logs_toggle(self, v):
+        on = bool(v)
+        try:
+            self.set_setting("save_logs_to_device", on)
+        except Exception:
+            pass
+        _apply_save_logs_mode(on)
+        if on and _DIR:
+            try:
+                _init_log()
+            except Exception:
+                pass
+            try:
+                if _CRUMB is not None:
+                    _CRUMB.path = File(_DIR, _CRUMB.NAME).getAbsolutePath()
+            except Exception:
+                pass
 
     def _wg_on_toggle(self, v):
         try:
@@ -27459,6 +27540,15 @@ class Plugin(BasePlugin):
             Divider(),
 
             Header(text=self._t("Инструменты")),
+            Switch(
+                key="save_logs_to_device",
+                text=self._t("Сохранять логи на устройство"),
+                default=True,
+                subtext=self._t("Сохранять отчёты и .txt-логи в Download/MaxTrace"),
+                icon="msg_download",
+                on_change=self._on_save_logs_toggle,
+                link_alias="save_logs_to_device",
+            ),
             Text(
                 text=self._t("Отчёты и списки"),
                 subtext=self._t("Инциденты, фризы, утечки, сеть, потоки"),

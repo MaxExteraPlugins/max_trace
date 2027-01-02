@@ -72,15 +72,7 @@ public final class MaxTraceStore {
                 Log.e(TAG, "init primary dir err", t);
             }
         }
-        if (sExternalMirrorDir == null) {
-            try {
-                File ext = new File("/storage/emulated/0/Download/CulpritDetector");
-                if (!ext.exists()) ext.mkdirs();
-                if (ext.exists() && ext.isDirectory() && ext.canWrite()) {
-                    sExternalMirrorDir = ext;
-                }
-            } catch (Throwable ignored) {}
-        }
+        // External mirror directory is controlled strictly by Python via setExternalMirrorDir().
 
         // Read previous session ID & write current session metadata
         try {
@@ -99,14 +91,23 @@ public final class MaxTraceStore {
     }
 
     public static void setExternalMirrorDir(String path) {
-        if (path == null || path.isEmpty()) return;
-        try {
-            File f = new File(path);
-            if (!f.exists()) f.mkdirs();
-            if (f.exists() && f.isDirectory() && f.canWrite()) {
-                sExternalMirrorDir = f;
+        synchronized (IO_LOCK) {
+            if (path == null || path.isEmpty()) {
+                sExternalMirrorDir = null;
+                return;
             }
-        } catch (Throwable ignored) {}
+            try {
+                File f = new File(path);
+                if (!f.exists()) f.mkdirs();
+                if (f.exists() && f.isDirectory() && f.canWrite()) {
+                    sExternalMirrorDir = f;
+                } else {
+                    sExternalMirrorDir = null;
+                }
+            } catch (Throwable ignored) {
+                sExternalMirrorDir = null;
+            }
+        }
     }
 
     public static File getPrimaryDir() {

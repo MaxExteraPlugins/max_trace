@@ -1,3 +1,7 @@
+## v1.2.13
+• папка и файлы логов переименованы из CulpritDetector в MaxTrace
+• добавлена настройка отключения сохранения логов и .txt-файлов на устройство
+
 ## v1.2.12
 • совместимость с exteraGram / AyuGram 13.5.0: `resolveUsername` в блоке канала автора переведён на `TLMethod_contacts_resolveUsername` (с fallback на `TLRPC$TL_contacts_resolveUsername`)
 
